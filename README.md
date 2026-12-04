@@ -29,9 +29,9 @@ Designed for inexpensive ESP32 camera boards, BIPOD-CAM can operate as either:
 
 BIPOD-CAM forms part of the wider **AI BIPOD** ecosystem and can feed:
 
-- **bipod-rknn** (Rockchip NPU event extraction)
-- **bipod-live** (supervised multi-camera recording)
-- **bipod-ov** (OpenVINO image classification and sorting)
+- **bipod-video** (Video event extraction)
+- **bipod-live** (Supervised multi-camera recording)
+- **bipod-image** (Image classification and sorting)
 
 Built upon Anatoli Arkhipenko's excellent FreeRTOS-based multi-client MJPEG server:
 
