@@ -1,5 +1,6 @@
+<img width="1280" height="640" alt="bipodlogo" src="https://github.com/user-attachments/assets/eb52990d-6c26-4d07-9b8a-bf34c2a8066f" />
 
-BIPOD-CAM
+##BIPOD-CAM
 
 ⚠️ EXPERIMENTAL / IN DEVELOPMENT: This firmware is an active work-in-progress prototype. Expect rough edges, breaking changes, and hardware quirks while FreeRTOS task timing, PSRAM buffering, and SD-card timelapse stability are being tuned. Provided without warranty—use at your own risk!
 Multi-Client FreeRTOS MJPEG Streaming + Timelapse Capture for ESP32-CAM
