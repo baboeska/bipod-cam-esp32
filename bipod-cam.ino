@@ -39,7 +39,7 @@ IPAddress STATIC_DNS1       (192, 168, 30, 1);
 // ==========================================
 const char* NTP_PRIMARY     = "192.168.30.1";
 const char* NTP_SECONDARY   = "nz.pool.ntp.org";
-const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
+const char* TZ_INFO =     "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3"; //substitute your POSIX time zone here :)
 
 // Periodic NTP refresh while running (once per hour is plenty; drift is tiny)
 #define NTP_REFRESH_INTERVAL_MS  (3600UL * 1000UL)
