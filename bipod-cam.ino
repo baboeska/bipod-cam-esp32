@@ -16,11 +16,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#define BOARD_AI_THINKER
+
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK SETTINGS
 // ==========================================
-const char* WIFI_SSID       = "YOUR_CAMERA_VLAN_SSID";
-const char* WIFI_PASSWORD   = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID       = "yours";
+const char* WIFI_PASSWORD   = "yours";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
@@ -59,7 +61,7 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 
 // Camera defaults
 #ifndef CAM_FRAMESIZE
-#define CAM_FRAMESIZE           FRAMESIZE_SVGA   // 800x600
+#define CAM_FRAMESIZE           FRAMESIZE_UXGA
 #endif
 #ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY        12               // 0-63, lower = better
@@ -644,11 +646,16 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     totalSavedSnaps++;
 }
 
+
+
+
+
 // ==========================================
 // 11. CAMERA INIT
 // ==========================================
 bool initCamera() {
-    camera_config_t config;
+    camera_config_t config = {};
+
     config.ledc_channel = LEDC_CHANNEL_0;
     config.ledc_timer   = LEDC_TIMER_0;
     config.pin_d0       = Y2_GPIO_NUM;
@@ -667,26 +674,42 @@ bool initCamera() {
     config.pin_sccb_scl = SIOC_GPIO_NUM;
     config.pin_pwdn     = PWDN_GPIO_NUM;
     config.pin_reset    = RESET_GPIO_NUM;
-    config.xclk_freq_hz = 20000000;
+    config.frame_size = CAM_FRAMESIZE;
+    config.xclk_freq_hz = 10000000;
     config.pixel_format = PIXFORMAT_JPEG;
-    config.frame_size   = CAM_FRAMESIZE;
     config.jpeg_quality = CAM_JPEG_QUALITY;
-    config.fb_count     = 2;
+    config.fb_count     = 1;              // Temporary diagnostic
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
     esp_err_t err = esp_camera_init(&config);
+
     if (err != ESP_OK) {
         Serial.printf("[CAM] Init failed: 0x%x\n", err);
         return false;
     }
+
+    Serial.println("[CAM] Initialisation successful");
+
     sensor_t* s = esp_camera_sensor_get();
-    if (s && s->id.PID == OV5640_PID) {
-        s->set_brightness(s, 1);
-        s->set_saturation(s, 0);
+
+    if (s) {
+        Serial.printf("[CAM] Sensor PID: 0x%04X\n", s->id.PID);
+        Serial.printf("[CAM] Sensor VER: 0x%04X\n", s->id.VER);
+        Serial.printf("[CAM] Sensor MID: 0x%02X%02X\n",
+              s->id.MIDH, s->id.MIDL);
+
+        if (s->id.PID == OV5640_PID) {
+            s->set_brightness(s, 1);
+            s->set_saturation(s, 0);
+        }
+    } else {
+        Serial.println("[CAM] WARNING: Sensor handle unavailable");
     }
+
     return true;
 }
+
 
 // ==========================================
 // 12. FREERTOS TASKS
@@ -741,77 +764,305 @@ void cameraCaptureTask(void* pvParameters) {
     }
 }
 
+
 void streamPushTask(void* pvParameters) {
-    uint32_t lastSentFrame[MAX_CLIENTS] = {0};
-    uint8_t* localCopy = (uint8_t*)heap_caps_malloc(160 * 1024, MALLOC_CAP_SPIRAM);
-    size_t   localCap  = localCopy ? 160 * 1024 : 0;
-    size_t   localLen  = 0;
+
+    struct ClientTxState {
+        bool sending = false;
+        size_t headerOffset = 0;
+        size_t jpegOffset = 0;
+        size_t tailOffset = 0;
+        size_t headerLen = 0;
+        uint32_t frameId = 0;
+        uint32_t lastProgressMs = 0;
+        char header[96];
+    };
+
+    ClientTxState tx[MAX_CLIENTS];
+
+    const char* FRAME_TAIL = "\r\n";
+    const size_t TAIL_LEN = 2;
+    const size_t CHUNK_SIZE = 1024;
+    const uint32_t CLIENT_TIMEOUT_MS = 15000;
+
+    uint8_t* localCopy = (uint8_t*)heap_caps_malloc(
+        160 * 1024,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+
+    size_t localCap = localCopy ? 160 * 1024 : 0;
+    size_t localLen = 0;
     uint32_t currentFrameId = 0;
 
-    if (!localCopy) Serial.println("[STREAM] WARN: no PSRAM for local buffer");
+    if (!localCopy) {
+        Serial.println("[STREAM] ERROR: PSRAM allocation failed");
+    }
+
+    Serial.println("[STREAM] Chunked streaming task started");
 
     while (true) {
+
+        // ------------------------------------------
+        // 1. ACCEPT NEW CLIENTS
+        // ------------------------------------------
+
         if (streamServer.hasClient()) {
+
             WiFiClient newClient = streamServer.available();
             bool placed = false;
+
             for (int i = 0; i < MAX_CLIENTS; i++) {
+
                 if (!activeClients[i] || !activeClients[i].connected()) {
-                    if (activeClients[i]) activeClients[i].stop();
+
+                    if (activeClients[i]) {
+                        activeClients[i].stop();
+                    }
+
+                    tx[i] = ClientTxState();
+
                     activeClients[i] = newClient;
                     activeClients[i].setNoDelay(true);
-                    activeClients[i].print(STREAM_HEADER);
-                    lastSentFrame[i] = 0;
-                    placed = true;
+
+                    size_t headerSize = strlen(STREAM_HEADER);
+
+                    size_t sent = activeClients[i].write(
+                        (const uint8_t*)STREAM_HEADER,
+                        headerSize
+                    );
+
+                    if (sent != headerSize) {
+                        Serial.printf(
+                            "[STREAM] Client %d: HTTP header failed\n", i
+                        );
+                        activeClients[i].stop();
+                    } else {
+                        Serial.printf(
+                            "[STREAM] Client %d connected\n", i
+                        );
+                        placed = true;
+                    }
+
                     break;
                 }
             }
-            if (!placed) newClient.stop();
+
+            if (!placed) {
+                newClient.stop();
+            }
         }
 
+        // ------------------------------------------
+        // 2. CHECK CONNECTED CLIENTS
+        // ------------------------------------------
+
         bool anyClient = false;
+        bool allIdle = true;
+
         for (int i = 0; i < MAX_CLIENTS; i++) {
-            if (activeClients[i] && activeClients[i].connected()) { anyClient = true; break; }
+
+            if (!activeClients[i]) continue;
+
+            if (!activeClients[i].connected()) {
+                activeClients[i].stop();
+                tx[i] = ClientTxState();
+                continue;
+            }
+
+            anyClient = true;
+
+            if (tx[i].sending) {
+                allIdle = false;
+            }
         }
+
         if (!anyClient || WiFi.status() != WL_CONNECTED) {
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
 
-        if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
-            if (frameCounter != currentFrameId && sharedJpegLen > 0) {
-                if (sharedJpegLen > localCap) {
-                    uint8_t* nb = (uint8_t*)heap_caps_realloc(localCopy, sharedJpegLen + 2048,
-                                                              MALLOC_CAP_SPIRAM);
-                    if (nb) { localCopy = nb; localCap = sharedJpegLen + 2048; }
+        // ------------------------------------------
+        // 3. UPDATE SHARED JPEG SNAPSHOT
+        // Only replace when all clients are idle.
+        // ------------------------------------------
+
+        if (allIdle && frameMutex != NULL) {
+
+            if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
+
+                if (frameCounter != currentFrameId &&
+                    sharedJpegLen > 0 &&
+                    sharedJpegBuf != NULL) {
+
+                    if (sharedJpegLen > localCap) {
+
+                        uint8_t* nb = (uint8_t*)heap_caps_realloc(
+                            localCopy,
+                            sharedJpegLen + 2048,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                        );
+
+                        if (nb) {
+                            localCopy = nb;
+                            localCap = sharedJpegLen + 2048;
+                        }
+                    }
+
+                    if (localCopy && sharedJpegLen <= localCap) {
+
+                        memcpy(
+                            localCopy,
+                            sharedJpegBuf,
+                            sharedJpegLen
+                        );
+
+                        localLen = sharedJpegLen;
+                        currentFrameId = frameCounter;
+                    }
                 }
-                if (localCopy && sharedJpegLen <= localCap) {
-                    memcpy(localCopy, sharedJpegBuf, sharedJpegLen);
-                    localLen = sharedJpegLen;
-                    currentFrameId = frameCounter;
-                }
+
+                xSemaphoreGive(frameMutex);
             }
-            xSemaphoreGive(frameMutex);
         }
 
-        if (localLen > 0) {
-            char partHdr[96];
-            int hdrLen = snprintf(partHdr, sizeof(partHdr), FRAME_HEADER, (unsigned)localLen);
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (!activeClients[i] || !activeClients[i].connected()) continue;
-                if (lastSentFrame[i] == currentFrameId) continue;
-                size_t needed = (size_t)hdrLen + localLen + 2;
-                if ((size_t)activeClients[i].availableForWrite() < needed) {
+        // ------------------------------------------
+        // 4. PROCESS EACH CLIENT INDEPENDENTLY
+        // ------------------------------------------
+
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+
+            WiFiClient& client = activeClients[i];
+            ClientTxState& state = tx[i];
+
+            if (!client || !client.connected()) {
+                continue;
+            }
+
+            // Start sending the current snapshot.
+            if (!state.sending && localLen > 0 &&
+                state.frameId != currentFrameId &&
+                currentFrameId != 0) {
+
+                int hdrLen = snprintf(
+                    state.header,
+                    sizeof(state.header),
+                    FRAME_HEADER,
+                    (unsigned)localLen
+                );
+
+                if (hdrLen <= 0 ||
+                    (size_t)hdrLen >= sizeof(state.header)) {
+                    client.stop();
+                    state = ClientTxState();
                     continue;
                 }
-                activeClients[i].write((const uint8_t*)partHdr, (size_t)hdrLen);
-                activeClients[i].write(localCopy, localLen);
-                activeClients[i].print("\r\n");
-                lastSentFrame[i] = currentFrameId;
+
+                state.headerLen = (size_t)hdrLen;
+                state.headerOffset = 0;
+                state.jpegOffset = 0;
+                state.tailOffset = 0;
+                state.frameId = currentFrameId;
+                state.lastProgressMs = millis();
+                state.sending = true;
+            }
+
+            if (!state.sending) {
+                continue;
+            }
+
+            // Disconnect clients that stop accepting data.
+            if (millis() - state.lastProgressMs >
+                CLIENT_TIMEOUT_MS) {
+
+                Serial.printf(
+                    "[STREAM] Client %d timed out\n", i
+                );
+
+                client.stop();
+                state = ClientTxState();
+                continue;
+            }
+
+            // --------------------------------------
+            // Select the next segment to transmit.
+            // --------------------------------------
+
+            const uint8_t* data = NULL;
+            size_t remaining = 0;
+            uint8_t segment = 0;
+
+            if (state.headerOffset < state.headerLen) {
+
+                data = (const uint8_t*)state.header;
+                data += state.headerOffset;
+
+                remaining = state.headerLen - state.headerOffset;
+                segment = 1;
+
+            } else if (state.jpegOffset < localLen) {
+
+                data = localCopy + state.jpegOffset;
+
+                remaining = localLen - state.jpegOffset;
+                segment = 2;
+
+            } else if (state.tailOffset < TAIL_LEN) {
+
+                data = (const uint8_t*)FRAME_TAIL;
+                data += state.tailOffset;
+
+                remaining = TAIL_LEN - state.tailOffset;
+                segment = 3;
+
+            } else {
+
+                // Entire frame successfully queued.
+                state.sending = false;
+
+                Serial.printf(
+                    "[STREAM] Client %d sent frame %lu (%u bytes)\n",
+                    i,
+                    (unsigned long)state.frameId,
+                    (unsigned)localLen
+                );
+
+                continue;
+            }
+
+            // --------------------------------------
+            // SEND A SMALL CHUNK
+            // --------------------------------------
+
+            size_t chunk = remaining;
+
+            if (chunk > CHUNK_SIZE) {
+              chunk = CHUNK_SIZE;
+            }
+
+            size_t written = client.write(data, chunk);
+
+            if (written > 0) {
+
+                state.lastProgressMs = millis();
+
+                if (segment == 1) {
+                    state.headerOffset += written;
+                }
+                else if (segment == 2) {
+                    state.jpegOffset += written;
+                }
+                else if (segment == 3) {
+                    state.tailOffset += written;
+                }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(15));
+
+        // Give the Wi-Fi stack and other tasks time to run.
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
+
+
 
 void sdWriterTask(void* pvParameters) {
     while (true) {
@@ -892,6 +1143,29 @@ void setup() {
     bootFolderId = esp_random() % 100000;
     uint64_t jitterMs = (uint64_t)(esp_random() % 3600ULL) * 1000ULL;
     scheduledRebootMs = (uint64_t)millis() + REBOOT_INTERVAL_MS + jitterMs;
+
+//Chatgpt Debug Code
+
+Serial.println("\n[MEM] Memory diagnostics:");
+
+Serial.printf("[MEM] PSRAM detected: %s\n",
+              psramFound() ? "YES" : "NO");
+
+Serial.printf("[MEM] PSRAM total: %u KB\n",
+              (unsigned)(ESP.getPsramSize() / 1024));
+
+Serial.printf("[MEM] PSRAM free: %u KB\n",
+              (unsigned)(ESP.getFreePsram() / 1024));
+
+Serial.printf("[MEM] PSRAM largest block: %u KB\n",
+              (unsigned)(
+                  heap_caps_get_largest_free_block(
+                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                  ) / 1024
+              ));
+
+Serial.printf("[MEM] Internal heap free: %u KB\n",
+              (unsigned)(ESP.getFreeHeap() / 1024));
 
     if (!initCamera()) {
         Serial.println("[ERR] Camera init failed -> reboot in 10 s");
