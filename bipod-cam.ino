@@ -201,6 +201,7 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 #define STATE_FILE              "/bipod-state.txt"
 #define REBOOT_OVERHEAD_S       3       // tune after testing: 2-5 s typical
 #define STATE_MIN_INTERVAL_S    60     // write state file at most once per 5 min
+#define STATE_MIN_INTERVAL_MS   (STATE_MIN_INTERVAL_S * 1000UL)
 
 struct TimeState {
     time_t   last_epoch         = 0;
