@@ -752,7 +752,7 @@ bool initCamera() {
     config.xclk_freq_hz = 17000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.jpeg_quality = CAM_JPEG_QUALITY;
-    config.fb_count     = 2;              // Temporary diagnostic
+    config.fb_count     = 2;           
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
