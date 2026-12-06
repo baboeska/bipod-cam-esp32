@@ -238,7 +238,7 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 // ==========================================
 #define STATE_FILE              "/bipod-state.txt"
 #define REBOOT_OVERHEAD_S       3       // tune after testing: 2-5 s typical
-#define STATE_MIN_INTERVAL_S    60     // write state file at most once per 5 min
+#define STATE_MIN_INTERVAL_S    60     // write state file at most once per min
 #define STATE_MIN_INTERVAL_MS   (STATE_MIN_INTERVAL_S * 1000UL)
 
 struct TimeState {
@@ -330,6 +330,10 @@ bool readTimeState() {
         strncpy(g_state.last_boot_reason, v.c_str(), sizeof(g_state.last_boot_reason) - 1);
         g_state.last_boot_reason[sizeof(g_state.last_boot_reason) - 1] = '\0';
     }
+    if (extract("last_folder", v)) {
+    strncpy(lastUsedFolder, v.c_str(), sizeof(lastUsedFolder) - 1);
+    lastUsedFolder[sizeof(lastUsedFolder) - 1] = '\0';
+    }
     return true;
 }
 
@@ -354,19 +358,22 @@ bool writeTimeState(const char* boot_reason) {
         strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &tmv);
     }
 
-    char buf[320];
+    char buf[384];
     int n = snprintf(buf, sizeof(buf),
         "last_epoch=%lld\n"
         "last_iso=%s\n"
         "sync_epoch=%lld\n"
         "reboots_since_sync=%lu\n"
         "total_boots=%lu\n"
-        "last_boot_reason=%s\n",
+        "last_boot_reason=%s\n"
+        "last_folder=%s\n",
         (long long)now_epoch, iso,
         (long long)g_state.sync_epoch,
         (unsigned long)g_state.reboots_since_sync,
         (unsigned long)g_state.total_boots,
-        boot_reason ? boot_reason : "unknown");
+        boot_reason ? boot_reason : "unknown",
+        lastUsedFolder);
+        
 
     char tmp[48];
     snprintf(tmp, sizeof(tmp), "%s.tmp", STATE_FILE);
@@ -1389,8 +1396,7 @@ void loop() {
         triggerNtpSync(false);
     }
 
-    // Periodic time-state checkpoint (every 5 min)
-        // Periodic time-state checkpoint, deferred if a JPEG is queued
+    // Periodic time-state checkpoint deffered if jpeg write is queued
     unsigned long nowMs = millis();
     if (sdReady && !sdSnapPending &&
         (nowMs - lastStateWriteMs > STATE_MIN_INTERVAL_MS)) {
