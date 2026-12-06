@@ -59,6 +59,42 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 #define FALLBACK_INTERVAL_MS    60000UL
 #endif
 
+// ============================================================
+// RTC DRIFT — REFERENCE GUIDE
+// ============================================================
+// Probable time drift since the last NTP sync, assuming the
+// ESP32's internal RTC runs at ~50 ppm (typical indoors, ~20–25 °C).
+// Worst case at temperature extremes (~150 ppm) is ~3× these values.
+//
+// Drift is roughly linear between syncs, so with hourly NTP
+// refresh (NTP_REFRESH_INTERVAL_MS = 3600 s) you sit at ~0.2 s.
+// The larger values only apply if NTP stops reaching the device.
+//
+//  Time since     Probable      Wall-clock
+//  last NTP       drift         error
+//  -----------    ---------     -----------
+//    1 hour       0.18 s        180 ms   ← normal refresh interval
+//    2 hours      0.36 s        360 ms
+//    6 hours      1.08 s        1.1 s
+//   12 hours      2.16 s        2.2 s
+//   24 hours      4.32 s        4.3 s
+//    3 days      12.96 s        13 s
+//    7 days      30.2 s         30 s
+//   30 days     129.6 s         2 min 10 s   ← 2-min bound crossed
+//   90 days     388.8 s         6 min 29 s
+//
+// Practical reading:
+//   - NTP working hourly → sub-second, always.
+//   - NTP down for days  → still inside 2 minutes.
+//   - NTP down ~1 month  → crosses 2 minutes; /status reports
+//                          time_source:"estimate" so you know.
+//   - NTP down 3 months  → ~6.5 min out, still flagged estimate.
+//
+// The device never silently lies: if NTP has not synced since
+// boot, /status → time_source is "estimate" (from SD-carried
+// last_epoch) or "unset" (first boot, no state file).
+// ============================================================
+
 // Camera defaults
 #ifndef CAM_FRAMESIZE
 #define CAM_FRAMESIZE           FRAMESIZE_UXGA
