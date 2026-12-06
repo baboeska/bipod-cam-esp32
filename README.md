@@ -7,6 +7,7 @@
 > BIPOD-CAM is currently an active prototype. Expect rough edges, breaking changes, and occasional hardware quirks while FreeRTOS task scheduling, PSRAM buffering, SD-card timelapse capture, and long-term stability continue to be refined.
 >
 > This software is provided without warranty. Use at your own risk.
+> No SD hotswapping yet.
 
 ---
 
