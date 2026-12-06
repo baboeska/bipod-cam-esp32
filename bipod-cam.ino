@@ -169,6 +169,8 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 // WINDOWS: H2testw (test) + guiformat/FAT32 Format (format, 64 KB).
 // ============================================================
 
+//Edit FALLBACK_INTERVAL_S to configure timelapse frequency.
+
 
 #ifndef FALLBACK_INTERVAL_S
 #define FALLBACK_INTERVAL_S     30
