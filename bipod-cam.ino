@@ -32,7 +32,7 @@ IPAddress STATIC_SUBNET     (255, 255, 255, 0);
 IPAddress STATIC_DNS1       (192, 168, 30, 1);
 
 // Set true only if your AP supports WPA3-SAE + 802.11w PMF.
-#define FORCE_WPA3_PMF      false
+#define FORCE_WPA3_PMF      true
 
 // ==========================================
 // 2. NTP & NZ TIMEZONE
@@ -55,9 +55,6 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 #define REBOOT_INTERVAL_MS      (14ULL * 24ULL * 3600ULL * 1000ULL)
 
 // Timelapse interval (default 60 s)
-#ifndef FALLBACK_INTERVAL_MS
-#define FALLBACK_INTERVAL_MS    60000UL
-#endif
 
 // ============================================================
 // RTC DRIFT — REFERENCE GUIDE
@@ -171,7 +168,7 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 
 //Edit FALLBACK_INTERVAL_S to configure timelapse frequency.
 
-
+// Timelapse interval (default 30 s)
 #ifndef FALLBACK_INTERVAL_S
 #define FALLBACK_INTERVAL_S     30
 #endif
@@ -273,6 +270,8 @@ size_t   sdSnapCap = 0;
 volatile bool sdSnapPending = false;
 
 bool     sdReady = false;
+volatile bool sdEjected = false;   // true = user asked for safe eject; block auto-remount
+bool tryRemountSD();
 bool     ntpSynced = false;
 bool     ntpSuccessSinceBoot = false;
 uint32_t bootFolderId = 0;
@@ -463,17 +462,40 @@ void markNtpSuccessFromBackground() {
 void handleHttpRoot() {
     String ip = WiFi.localIP().toString();
     String html =
-        "<!DOCTYPE html><html><head><title>Bipod-Cam</title>"
+                "<!DOCTYPE html><html><head><title>Bipod-Cam</title>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{font-family:sans-serif;background:#111;color:#eee;padding:16px}"
         "img{max-width:100%;border:1px solid #333;border-radius:6px}"
-        "a{color:#58a6ff}</style></head><body>"
+        "a{color:#58a6ff}"
+        "button{background:#222;color:#eee;border:1px solid #555;border-radius:6px;"
+        "padding:10px 16px;margin:4px;font-size:16px;cursor:pointer}"
+        "button:active{background:#444}"
+        "#msg{margin-top:8px;color:#8f8}</style></head><body>"
         "<h2>Bipod-Cam (" BOARD_NAME ")</h2>"
         "<p><a href='/jpg'>/jpg</a> | "
         "<a href='/trigger'>/trigger</a> | "
         "<a href='/status'>/status</a> | "
         "<a href='http://" + ip + ":" + String(STREAM_PORT) + "/'>:" + String(STREAM_PORT) + " (MJPEG)</a></p>"
+
+        "<h3>SD Card</h3>"
+        "<button onclick=\"act('/eject')\">Safe Eject</button>"
+        "<button onclick=\"act('/remount')\">Remount</button>"
+        "<div id='msg'></div>"
+
         "<img src='http://" + ip + ":" + String(STREAM_PORT) + "/' alt='Live Stream'/>"
+
+        "<script>"
+        "async function act(u){"
+        "  document.getElementById('msg').textContent='working...';"
+        "  try{"
+        "    const r=await fetch(u);"
+        "    const j=await r.json();"
+        "    document.getElementById('msg').textContent=JSON.stringify(j);"
+        "  }catch(e){"
+        "    document.getElementById('msg').textContent='error: '+e;"
+        "  }"
+        "}"
+        "</script>"
         "</body></html>";
     httpServer.send(200, "text/html", html);
 }
@@ -598,6 +620,73 @@ void handleHttpStatus() {
     httpServer.send(200, "application/json", json);
 }
 
+void handleHttpEject() {
+    httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
+    if (!sdReady) {
+        httpServer.send(200, "application/json",
+                        "{\"ejected\":false,\"note\":\"SD not mounted\"}");
+        return;
+    }
+
+    // 1. Stop new writes being queued
+    sdEjected = true;
+
+    // 2. Wait for the writer task to finish any in-flight write.
+    //    It holds sdMutex while writing; grabbing it guarantees the write
+    //    is complete (or that we wait for it).
+    bool drained = false;
+    for (int i = 0; i < 20; i++) {          // up to ~2 s
+        if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            // Also wait out a queued snapshot so we don't drop one mid-write
+            if (!sdSnapPending) {
+                xSemaphoreGive(sdMutex);
+                drained = true;
+                break;
+            }
+            xSemaphoreGive(sdMutex);
+        }
+        delay(100);
+    }
+
+    if (!drained) {
+        sdEjected = false;
+        httpServer.send(503, "application/json",
+                        "{\"ejected\":false,\"note\":\"writer busy, try again\"}");
+        return;
+    }
+
+    // 3. Unmount. Flushes FAT metadata and powers down the SD interface.
+#if defined(BOARD_AI_THINKER)
+    SD_MMC.end();
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+    SD.end();
+#endif
+
+    sdReady = false;
+    Serial.println("[SD] Safe eject complete — card can be removed");
+
+    httpServer.send(200, "application/json",
+                    "{\"ejected\":true,\"note\":\"card can be removed now\"}");
+}
+
+void handleHttpRemount() {
+    httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
+    // Clear the eject flag so the monitor/helper will actually try.
+    sdEjected = false;
+    sdReady   = false;          // force a fresh mount attempt
+
+    bool ok = tryRemountSD();
+    if (ok) {
+        httpServer.send(200, "application/json",
+                        "{\"remounted\":true}");
+    } else {
+        httpServer.send(503, "application/json",
+                        "{\"remounted\":false,\"note\":\"no card or mount failed\"}");
+    }
+}
+
 // ==========================================
 // 10. SD INIT, RING BUFFER, SNAPSHOT WRITE
 // ==========================================
@@ -676,6 +765,7 @@ void enforceRingBuffer() {
                 );
                 if (!protectedFolder) candidates.push_back(name);
             }
+            entry.close();
             entry = root.openNextFile();
         }
         root.close();
@@ -747,6 +837,7 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     File file = SD_FS.open(tmpPath, FILE_WRITE);
     if (!file) {
         Serial.printf("[SD] Could not open %s for write\n", tmpPath);
+        sdReady = false;
         return;
     }
     size_t written = file.write(buf, len);
@@ -755,17 +846,64 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
         Serial.printf("[SD] Short write: %u/%u -> discarding\n",
                       (unsigned)written, (unsigned)len);
         SD_FS.remove(tmpPath);
+        sdReady = false;
         return;
     }
     if (!SD_FS.rename(tmpPath, filePath)) {
         Serial.printf("[SD] Rename failed: %s -> %s\n", tmpPath, filePath);
         SD_FS.remove(tmpPath);
+        sdReady = false;
         return;
     }
     totalSavedSnaps++;
 }
 
+// Attempt to (re)mount the SD card. Returns true on success.
+// Safe to call repeatedly; cheap when already mounted.
+bool tryRemountSD() {
+    if (sdEjected) return false;   // ← new guard: user wants the card out
+    if (sdReady) return true;
 
+    // Debounce: only try every ~3 s
+    static unsigned long lastAttempt = 0;
+    if (millis() - lastAttempt < 3000) return false;
+    lastAttempt = millis();
+
+    Serial.println("[SD] Attempting (re)mount...");
+
+#if defined(BOARD_AI_THINKER)
+    // SD_MMC.begin() is safe to call again; it tears down and re-inits.
+    SD_MMC.end();
+    bool ok = SD_MMC.begin("/sdcard", true);
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+    SD.end();
+    bool ok = SD.begin(SD_CS_PIN, SPI, 40000000);
+#endif
+    if (!ok) {
+        Serial.println("[SD] Remount failed");
+        return false;
+    }
+
+    // Verify the card actually responds (some wedged cards "mount" then fail)
+    uint64_t total = SD_FS.totalBytes();
+    if (total < 100ULL * 1024ULL * 1024ULL) {
+        Serial.printf("[SD] Remount looked OK but total=%llu B — treating as failed\n",
+                      (unsigned long long)total);
+        return false;
+    }
+
+    // Fresh mount — reload persistent state so last_folder / last_epoch
+    // reflect whatever card is now inserted.
+    sdReady = true;
+    readTimeState();
+
+    Serial.printf("[SD] Remounted. Total=%llu MB, Free=%llu MB\n",
+                  (unsigned long long)(total / (1024ULL * 1024ULL)),
+                  (unsigned long long)((total - SD_FS.usedBytes()) / (1024ULL * 1024ULL)));
+
+    sdReady = true;
+    return true;
+}
 
 
 
@@ -860,7 +998,7 @@ void cameraCaptureTask(void* pvParameters) {
         }
 
         // 2. Timelapse copy
-        if (sdReady && !sdSnapPending &&
+        if (sdReady && !sdEjected && !sdSnapPending &&
             (millis() - lastTimelapseQueueMs >= FALLBACK_INTERVAL_MS)) {
             if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
                 if (fb->len > sdSnapCap) {
@@ -1198,6 +1336,57 @@ void sdWriterTask(void* pvParameters) {
     }
 }
 
+void sdMonitorTask(void* pvParameters) {
+    esp_task_wdt_add(NULL);
+    int consecutiveFailures = 0;
+
+    while (true) {
+        esp_task_wdt_reset();
+
+        if (!sdReady) {                          // ← outer if
+            if (tryRemountSD()) {
+                consecutiveFailures = 0;
+            } else {
+                consecutiveFailures++;
+                if (consecutiveFailures >= 5) {
+                    consecutiveFailures = 0;
+
+                    // Cap reboot-recovery attempts...
+                    static int rebootAttempts = 0;
+                    static unsigned long lastRebootMs = 0;
+
+                    if (millis() - lastRebootMs > 3600UL * 1000UL) {
+                        rebootAttempts = 0;
+                    }
+
+                    if (rebootAttempts < 3) {
+                        rebootAttempts++;
+                        lastRebootMs = millis();
+                        Serial.printf("[SD] Reboot recovery attempt %d/3\n", rebootAttempts);
+                        persistBeforeReboot("sd_remount_failed");
+                        delay(200);
+                        ESP.restart();
+                    } else {
+                        Serial.println("[SD] Reboot cap reached — staying up with sdReady=false");
+                        Serial.println("[SD] Insert a good card and hit /remount, or power cycle.");
+                        vTaskDelay(pdMS_TO_TICKS(30000));
+                    }
+                }                                 // ← closes `if (consecutiveFailures >= 5)`
+            }                                     // ← closes `else` of `if (tryRemountSD())`
+        } else {                                  // ← outer `else` of `if (!sdReady)`
+            // Periodic liveness check: if the card was pulled, totalBytes
+            // will drop to 0 or the filesystem call will fail.
+            if (SD_FS.totalBytes() == 0) {
+                Serial.println("[SD] Card disappeared (totalBytes=0)");
+                sdReady = false;
+                consecutiveFailures = 0;
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
 // ==========================================
 // 13. SETUP
 // ==========================================
@@ -1346,12 +1535,15 @@ Serial.printf("[MEM] Internal heap free: %u KB\n",
     httpServer.on("/jpg",      HTTP_GET, handleHttpJpg);
     httpServer.on("/trigger",  HTTP_GET, handleHttpTrigger);
     httpServer.on("/status",   HTTP_GET, handleHttpStatus);
+    httpServer.on("/eject",    HTTP_GET, handleHttpEject);      // ← add here
+    httpServer.on("/remount",  HTTP_GET, handleHttpRemount);    // ← add here
     httpServer.begin();
     streamServer.begin();
 
     xTaskCreatePinnedToCore(cameraCaptureTask, "CamCapture", 8192,  NULL, 2, NULL, 1);
     xTaskCreatePinnedToCore(streamPushTask,    "StreamPush", 8192,  NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(sdWriterTask,      "SDWriter",   10240, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(sdMonitorTask, "SDMonitor", 4096, NULL, 1, NULL, 0);
 }
 
 // ==========================================
