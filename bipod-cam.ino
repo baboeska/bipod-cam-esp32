@@ -19,13 +19,8 @@
 #define BOARD_AI_THINKER
 
 // ==========================================
-// 0. USER-EDITABLE SETTINGS
+// 1. WIFI, IDENTITY & NETWORK SETTINGS
 // ==========================================
-// Everything you'd normally want to tune lives here.
-// Board pinouts, struct definitions, and implementation
-// details are further down — you shouldn't need to touch them.
-
-// ---- WiFi & identity ----
 const char* WIFI_SSID       = "yours";
 const char* WIFI_PASSWORD   = "yours";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
@@ -39,146 +34,38 @@ IPAddress STATIC_DNS1       (192, 168, 30, 1);
 // Set true only if your AP supports WPA3-SAE + 802.11w PMF.
 #define FORCE_WPA3_PMF      false
 
-// ---- NTP & timezone ----
+// ==========================================
+// 2. NTP & NZ TIMEZONE
+// ==========================================
 const char* NTP_PRIMARY     = "192.168.30.1";
 const char* NTP_SECONDARY   = "nz.pool.ntp.org";
 const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 
-// Refresh NTP hourly while running (drift is tiny)
-#define NTP_REFRESH_INTERVAL_S  3600
-#define NTP_REFRESH_INTERVAL_MS (NTP_REFRESH_INTERVAL_S * 1000UL)
+// Periodic NTP refresh while running (once per hour is plenty; drift is tiny)
+#define NTP_REFRESH_INTERVAL_MS  (3600UL * 1000UL)
 
-// Retry NTP every 60 s while unsynced
-#define NTP_RETRY_INTERVAL_S    60
-#define NTP_RETRY_INTERVAL_MS   (NTP_RETRY_INTERVAL_S * 1000UL)
+// ==========================================
+// 3. STREAM, HTTP, SD & WATCHDOG
+// ==========================================
+#define HTTP_PORT               80
+#define STREAM_PORT             81
+#define MAX_CLIENTS             6
+#define MIN_FREE_SPACE_MB       250
+#define WDT_TIMEOUT_S           30
+#define REBOOT_INTERVAL_MS      (14ULL * 24ULL * 3600ULL * 1000ULL)
 
-// ---- Timelapse ----
-// ============================================================
-// TIMELAPSE INTERVAL — REFERENCE GUIDE
-// ============================================================
-// Assumptions: FRAMESIZE_UXGA, JPEG_QUALITY 12, ~180 KB/frame
-// average (day/night mix). Usable capacity ≈ nominal × 0.92
-// (FAT32 slack + MIN_FREE_SPACE_MB reserve).
-//
-// Read this table as: "if I run for THIS LONG on THIS CARD,
-// what interval fills it?"  Longer run → longer interval.
-// Bigger card → shorter interval.
-//
-// All values in SECONDS.
-//
-//                | 2 weeks | 1 month | 3 months | 6 months | 1 year
-//   -------------+---------+---------+----------+----------+---------
-//    8 GB (7.4)  |   30    |   60    |   180    |   360    |   720
-//   16 GB (14.8) |   15    |   30    |    90    |   180    |   360
-//   32 GB (29.8) |   10*   |   15    |    45    |    90    |   180
-//   64 GB (59.6) |   10*   |   10*   |    22    |    45    |    90
-//  128 GB (119)  |   10*   |   10*   |    11    |    22    |    45
-//
-//   * = capacity allows a shorter interval, but the AI-Thinker
-//       can't sustain it (35 ms capture loop + 200 ms SD writer
-//       loop), and FAT32 file-count limits bite. ~10 s is the
-//       practical floor for this hardware.
-//
-// Sanity checks:
-//   30 s on 128 GB over 1 month  → ~15 GB used (~12%) — lots of headroom
-//   30 s on 128 GB over 3 months → ~45 GB used (~38%) — comfortable
-//   30 s on  32 GB over 1 month  → ~15 GB used (~50%) — fine
-//   30 s on   8 GB over 1 month  → ~15 GB needed, card is ~7 GB → ring buffer purges
-//
-// Current setting: 30 s — suits 128 GB over ~3 months, or
-// 32 GB over ~1 month. Conservative for 128 GB/1 month (uses
-// only ~12%), which is fine if you value headroom over density.
-// ============================================================
-#ifndef FALLBACK_INTERVAL_S
-#define FALLBACK_INTERVAL_S     30
+// Timelapse interval (default 60 s)
+#ifndef FALLBACK_INTERVAL_MS
+#define FALLBACK_INTERVAL_MS    60000UL
 #endif
-#define FALLBACK_INTERVAL_MS    (FALLBACK_INTERVAL_S * 1000UL)
 
-
-// ---- Camera ----
+// Camera defaults
 #ifndef CAM_FRAMESIZE
 #define CAM_FRAMESIZE           FRAMESIZE_UXGA
 #endif
 #ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY        12               // 0-63, lower = better
 #endif
-
-// ---- Storage & ring buffer ----
-#define MIN_FREE_SPACE_MB       250
-
-// Checkpoint the time state to SD every 60 s.
-// Worst-case staleness after power cut ≈ this value + walk time.
-#define STATE_MIN_INTERVAL_S    60
-#define STATE_MIN_INTERVAL_MS   (STATE_MIN_INTERVAL_S * 1000UL)
-
-// Seconds added to last_epoch when seeding the clock on boot.
-// Tune after measuring: time from settimeofday() to writeTimeState("power_on").
-#define REBOOT_OVERHEAD_S       3
-
-// ============================================================
-// SD CARD TESTING & FORMATTING — REFERENCE (Linux)
-// ============================================================
-// TESTING (do this BEFORE trusting a card):
-//   Install F3:    sudo apt install f3        (or dnf/pacman)
-//   Identify card: lsblk                      (find e.g. /dev/sdb)
-//   WARNING: the following DESTROYS all data on the card.
-//   Write test:    sudo f3write /media/$USER/CARD
-//   Verify test:   sudo f3read  /media/$USER/CARD
-//   If f3read reports any corrupted sectors, the card is bad —
-//   do not use it for timelapse. A "dodgy" card that passes F3
-//   is probably fine; one that fails will silently corrupt images.
-//
-// FORMATTING (FAT32, 64 KB clusters — required for >32 GB cards):
-//   Unmount first: sudo umount /dev/sdb1
-//   Format:        sudo mkfs.fat -F 32 -s 128 -n TIMELAPSE /dev/sdb1
-//                  (-F 32 = FAT32, -s 128 = 128 sectors × 512 B = 64 KB
-//                   clusters, -n = volume label)
-//   Note: cards ≤32 GB can use default cluster size (-s omitted), but
-//   64 KB clusters are still recommended for many small JPEGs — they
-//   reduce FAT table churn at the cost of ~32 KB slack per file.
-//   For 128 GB cards, 64 KB clusters are mandatory: FAT32 with smaller
-//   clusters cannot address the full capacity.
-//
-// WINDOWS: H2testw (test) + guiformat/FAT32 Format (format, 64 KB).
-// ============================================================
-
-// ---- System ----
-#define HTTP_PORT               80
-#define STREAM_PORT             81
-#define MAX_CLIENTS             6
-
-#define WDT_TIMEOUT_S           30
-#define WDT_TIMEOUT_MS          (WDT_TIMEOUT_S * 1000UL)
-
-// 14-day scheduled maintenance reboot
-#define REBOOT_INTERVAL_DAYS    14
-#define REBOOT_INTERVAL_S       (REBOOT_INTERVAL_DAYS * 24UL * 3600UL)
-#define REBOOT_INTERVAL_MS      ((uint64_t)REBOOT_INTERVAL_S * 1000ULL)
-
-// ---- Network timeouts ----
-#define WIFI_CONNECT_TIMEOUT_S  15
-#define WIFI_CONNECT_TIMEOUT_MS (WIFI_CONNECT_TIMEOUT_S * 1000UL)
-
-#define WIFI_RECONNECT_CHECK_S  15
-#define WIFI_RECONNECT_CHECK_MS (WIFI_RECONNECT_CHECK_S * 1000UL)
-
-#define STREAM_CLIENT_TIMEOUT_S  15
-#define STREAM_CLIENT_TIMEOUT_MS (STREAM_CLIENT_TIMEOUT_S * 1000UL)
-
-// ==========================================
-// 1. WIFI, IDENTITY & NETWORK SETTINGS
-// ==========================================
-// (moved to Section 0 above)
-
-// ==========================================
-// 2. NTP & NZ TIMEZONE
-// ==========================================
-// (moved to Section 0 above)
-
-// ==========================================
-// 3. STREAM, HTTP, SD & WATCHDOG
-// ==========================================
-// (moved to Section 0 above)
 
 // ==========================================
 // 4. BOARD PINOUTS
@@ -239,6 +126,8 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 // 5. PERSISTENT TIME STATE (survives reboot via SD)
 // ==========================================
 #define STATE_FILE              "/bipod-state.txt"
+#define REBOOT_OVERHEAD_S       3       // tune after testing: 2-5 s typical
+#define STATE_MIN_INTERVAL_S    300     // write state file at most once per 5 min
 
 struct TimeState {
     time_t   last_epoch         = 0;
@@ -614,7 +503,7 @@ bool initSD() {
                   (unsigned long long)freeMB);
     if (totalMB < 100) {
         Serial.println("[SD] WARNING: card reports < 100 MB. If this is a large card, "
-                       "reformat FAT32 with 64K clusters (mkfs.fat -F 32 -s 128).");
+                       "reformat FAT32 with 64K clusters (mkfs.fat -F 32 -s 64).");
     }
 
     // Sweep any leftover .tmp files from a previous interrupted write
@@ -757,6 +646,10 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     totalSavedSnaps++;
 }
 
+
+
+
+
 // ==========================================
 // 11. CAMERA INIT
 // ==========================================
@@ -768,4 +661,628 @@ bool initCamera() {
     config.pin_d0       = Y2_GPIO_NUM;
     config.pin_d1       = Y3_GPIO_NUM;
     config.pin_d2       = Y4_GPIO_NUM;
-    config.pin_d3       = Y5_
+    config.pin_d3       = Y5_GPIO_NUM;
+    config.pin_d4       = Y6_GPIO_NUM;
+    config.pin_d5       = Y7_GPIO_NUM;
+    config.pin_d6       = Y8_GPIO_NUM;
+    config.pin_d7       = Y9_GPIO_NUM;
+    config.pin_xclk     = XCLK_GPIO_NUM;
+    config.pin_pclk     = PCLK_GPIO_NUM;
+    config.pin_vsync    = VSYNC_GPIO_NUM;
+    config.pin_href     = HREF_GPIO_NUM;
+    config.pin_sccb_sda = SIOD_GPIO_NUM;
+    config.pin_sccb_scl = SIOC_GPIO_NUM;
+    config.pin_pwdn     = PWDN_GPIO_NUM;
+    config.pin_reset    = RESET_GPIO_NUM;
+    config.frame_size = CAM_FRAMESIZE;
+    config.xclk_freq_hz = 17000000;
+    config.pixel_format = PIXFORMAT_JPEG;
+    config.jpeg_quality = CAM_JPEG_QUALITY;
+    config.fb_count     = 2;              // Temporary diagnostic
+    config.fb_location  = CAMERA_FB_IN_PSRAM;
+    config.grab_mode    = CAMERA_GRAB_LATEST;
+
+    esp_err_t err = esp_camera_init(&config);
+
+    if (err != ESP_OK) {
+        Serial.printf("[CAM] Init failed: 0x%x\n", err);
+        return false;
+    }
+
+    Serial.println("[CAM] Initialisation successful");
+
+    sensor_t* s = esp_camera_sensor_get();
+
+    if (s) {
+        Serial.printf("[CAM] Sensor PID: 0x%04X\n", s->id.PID);
+        Serial.printf("[CAM] Sensor VER: 0x%04X\n", s->id.VER);
+        Serial.printf("[CAM] Sensor MID: 0x%02X%02X\n",
+              s->id.MIDH, s->id.MIDL);
+
+        if (s->id.PID == OV5640_PID) {
+            s->set_brightness(s, 1);
+            s->set_saturation(s, 0);
+        }
+    } else {
+        Serial.println("[CAM] WARNING: Sensor handle unavailable");
+    }
+
+    return true;
+}
+
+
+// ==========================================
+// 12. FREERTOS TASKS
+// ==========================================
+void cameraCaptureTask(void* pvParameters) {
+    esp_task_wdt_add(NULL);
+    while (true) {
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (!fb) {
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        esp_task_wdt_reset();
+
+        // 1. Publish to shared buffer
+        if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
+            if (fb->len > sharedJpegCap) {
+                uint8_t* nb = (uint8_t*)heap_caps_realloc(sharedJpegBuf, fb->len + 2048,
+                                                          MALLOC_CAP_SPIRAM);
+                if (nb) { sharedJpegBuf = nb; sharedJpegCap = fb->len + 2048; }
+            }
+            if (sharedJpegBuf && fb->len <= sharedJpegCap) {
+                memcpy(sharedJpegBuf, fb->buf, fb->len);
+                sharedJpegLen = fb->len;
+                frameCounter++;
+            }
+            xSemaphoreGive(frameMutex);
+        }
+
+        // 2. Timelapse copy
+        if (sdReady && !sdSnapPending &&
+            (millis() - lastTimelapseQueueMs >= FALLBACK_INTERVAL_MS)) {
+            if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+                if (fb->len > sdSnapCap) {
+                    uint8_t* nb = (uint8_t*)heap_caps_realloc(sdSnapBuf, fb->len + 2048,
+                                                              MALLOC_CAP_SPIRAM);
+                    if (nb) { sdSnapBuf = nb; sdSnapCap = fb->len + 2048; }
+                }
+                if (sdSnapBuf && fb->len <= sdSnapCap && !sdSnapPending) {
+                    memcpy(sdSnapBuf, fb->buf, fb->len);
+                    sdSnapLen = fb->len;
+                    sdSnapPending = true;
+                    lastTimelapseQueueMs = millis();
+                }
+                xSemaphoreGive(sdMutex);
+            }
+        }
+
+        esp_camera_fb_return(fb);
+        vTaskDelay(pdMS_TO_TICKS(35));
+    }
+}
+
+
+void streamPushTask(void* pvParameters) {
+
+    struct ClientTxState {
+        bool sending = false;
+        size_t headerOffset = 0;
+        size_t jpegOffset = 0;
+        size_t tailOffset = 0;
+        size_t headerLen = 0;
+        uint32_t frameId = 0;
+        uint32_t lastProgressMs = 0;
+        char header[96];
+    };
+
+    ClientTxState tx[MAX_CLIENTS];
+
+    const char* FRAME_TAIL = "\r\n";
+    const size_t TAIL_LEN = 2;
+    const size_t CHUNK_SIZE = 1024;
+    const uint32_t CLIENT_TIMEOUT_MS = 15000;
+
+    uint8_t* localCopy = (uint8_t*)heap_caps_malloc(
+        160 * 1024,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+
+    size_t localCap = localCopy ? 160 * 1024 : 0;
+    size_t localLen = 0;
+    uint32_t currentFrameId = 0;
+
+    if (!localCopy) {
+        Serial.println("[STREAM] ERROR: PSRAM allocation failed");
+    }
+
+    Serial.println("[STREAM] Chunked streaming task started");
+
+    while (true) {
+
+        // ------------------------------------------
+        // 1. ACCEPT NEW CLIENTS
+        // ------------------------------------------
+
+        if (streamServer.hasClient()) {
+
+            WiFiClient newClient = streamServer.available();
+            bool placed = false;
+
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+
+                if (!activeClients[i] || !activeClients[i].connected()) {
+
+                    if (activeClients[i]) {
+                        activeClients[i].stop();
+                    }
+
+                    tx[i] = ClientTxState();
+
+                    activeClients[i] = newClient;
+                    activeClients[i].setNoDelay(true);
+
+                    size_t headerSize = strlen(STREAM_HEADER);
+
+                    size_t sent = activeClients[i].write(
+                        (const uint8_t*)STREAM_HEADER,
+                        headerSize
+                    );
+
+                    if (sent != headerSize) {
+                        Serial.printf(
+                            "[STREAM] Client %d: HTTP header failed\n", i
+                        );
+                        activeClients[i].stop();
+                    } else {
+                        Serial.printf(
+                            "[STREAM] Client %d connected\n", i
+                        );
+                        placed = true;
+                    }
+
+                    break;
+                }
+            }
+
+            if (!placed) {
+                newClient.stop();
+            }
+        }
+
+        // ------------------------------------------
+        // 2. CHECK CONNECTED CLIENTS
+        // ------------------------------------------
+
+        bool anyClient = false;
+        bool allIdle = true;
+
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+
+            if (!activeClients[i]) continue;
+
+            if (!activeClients[i].connected()) {
+                activeClients[i].stop();
+                tx[i] = ClientTxState();
+                continue;
+            }
+
+            anyClient = true;
+
+            if (tx[i].sending) {
+                allIdle = false;
+            }
+        }
+
+        if (!anyClient || WiFi.status() != WL_CONNECTED) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        // ------------------------------------------
+        // 3. UPDATE SHARED JPEG SNAPSHOT
+        // Only replace when all clients are idle.
+        // ------------------------------------------
+
+        if (allIdle && frameMutex != NULL) {
+
+            if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
+
+                if (frameCounter != currentFrameId &&
+                    sharedJpegLen > 0 &&
+                    sharedJpegBuf != NULL) {
+
+                    if (sharedJpegLen > localCap) {
+
+                        uint8_t* nb = (uint8_t*)heap_caps_realloc(
+                            localCopy,
+                            sharedJpegLen + 2048,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                        );
+
+                        if (nb) {
+                            localCopy = nb;
+                            localCap = sharedJpegLen + 2048;
+                        }
+                    }
+
+                    if (localCopy && sharedJpegLen <= localCap) {
+
+                        memcpy(
+                            localCopy,
+                            sharedJpegBuf,
+                            sharedJpegLen
+                        );
+
+                        localLen = sharedJpegLen;
+                        currentFrameId = frameCounter;
+                    }
+                }
+
+                xSemaphoreGive(frameMutex);
+            }
+        }
+
+        // ------------------------------------------
+        // 4. PROCESS EACH CLIENT INDEPENDENTLY
+        // ------------------------------------------
+
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+
+            WiFiClient& client = activeClients[i];
+            ClientTxState& state = tx[i];
+
+            if (!client || !client.connected()) {
+                continue;
+            }
+
+            // Start sending the current snapshot.
+            if (!state.sending && localLen > 0 &&
+                state.frameId != currentFrameId &&
+                currentFrameId != 0) {
+
+                int hdrLen = snprintf(
+                    state.header,
+                    sizeof(state.header),
+                    FRAME_HEADER,
+                    (unsigned)localLen
+                );
+
+                if (hdrLen <= 0 ||
+                    (size_t)hdrLen >= sizeof(state.header)) {
+                    client.stop();
+                    state = ClientTxState();
+                    continue;
+                }
+
+                state.headerLen = (size_t)hdrLen;
+                state.headerOffset = 0;
+                state.jpegOffset = 0;
+                state.tailOffset = 0;
+                state.frameId = currentFrameId;
+                state.lastProgressMs = millis();
+                state.sending = true;
+            }
+
+            if (!state.sending) {
+                continue;
+            }
+
+            // Disconnect clients that stop accepting data.
+            if (millis() - state.lastProgressMs >
+                CLIENT_TIMEOUT_MS) {
+
+                Serial.printf(
+                    "[STREAM] Client %d timed out\n", i
+                );
+
+                client.stop();
+                state = ClientTxState();
+                continue;
+            }
+
+            // --------------------------------------
+            // Select the next segment to transmit.
+            // --------------------------------------
+
+            const uint8_t* data = NULL;
+            size_t remaining = 0;
+            uint8_t segment = 0;
+
+            if (state.headerOffset < state.headerLen) {
+
+                data = (const uint8_t*)state.header;
+                data += state.headerOffset;
+
+                remaining = state.headerLen - state.headerOffset;
+                segment = 1;
+
+            } else if (state.jpegOffset < localLen) {
+
+                data = localCopy + state.jpegOffset;
+
+                remaining = localLen - state.jpegOffset;
+                segment = 2;
+
+            } else if (state.tailOffset < TAIL_LEN) {
+
+                data = (const uint8_t*)FRAME_TAIL;
+                data += state.tailOffset;
+
+                remaining = TAIL_LEN - state.tailOffset;
+                segment = 3;
+
+            } else {
+
+                // Entire frame successfully queued.
+                state.sending = false;
+
+                Serial.printf(
+                    "[STREAM] Client %d sent frame %lu (%u bytes)\n",
+                    i,
+                    (unsigned long)state.frameId,
+                    (unsigned)localLen
+                );
+
+                continue;
+            }
+
+            // --------------------------------------
+            // SEND A SMALL CHUNK
+            // --------------------------------------
+
+            size_t chunk = remaining;
+
+            if (chunk > CHUNK_SIZE) {
+              chunk = CHUNK_SIZE;
+            }
+
+            size_t written = client.write(data, chunk);
+
+            if (written > 0) {
+
+                state.lastProgressMs = millis();
+
+                if (segment == 1) {
+                    state.headerOffset += written;
+                }
+                else if (segment == 2) {
+                    state.jpegOffset += written;
+                }
+                else if (segment == 3) {
+                    state.tailOffset += written;
+                }
+            }
+        }
+
+        // Give the Wi-Fi stack and other tasks time to run.
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+
+
+void sdWriterTask(void* pvParameters) {
+    while (true) {
+        if (sdSnapPending) {
+            if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
+                if (sdSnapPending && sdSnapBuf && sdSnapLen > 0) {
+                    writeSnapshotToSD(sdSnapBuf, sdSnapLen);
+                    sdSnapPending = false;
+                }
+                xSemaphoreGive(sdMutex);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+
+// ==========================================
+// 13. SETUP
+// ==========================================
+void setup() {
+    Serial.begin(115200);
+    delay(300);
+    Serial.println("\n=== Bipod ESP32 Camera ===");
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+    esp_task_wdt_config_t wdt_cfg = {
+        .timeout_ms = WDT_TIMEOUT_S * 1000,
+        .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+        .trigger_panic = true,
+    };
+    esp_err_t wdtErr = esp_task_wdt_init(&wdt_cfg);
+    if (wdtErr == ESP_ERR_INVALID_STATE) {
+        wdtErr = esp_task_wdt_reconfigure(&wdt_cfg);
+    }
+#else
+    esp_err_t wdtErr = esp_task_wdt_init(WDT_TIMEOUT_S, true);
+#endif
+    if (wdtErr != ESP_OK) Serial.printf("[SYS] WDT init: 0x%x\n", wdtErr);
+    esp_task_wdt_add(NULL);
+
+    frameMutex = xSemaphoreCreateMutex();
+    sdMutex    = xSemaphoreCreateMutex();
+    stateMutex = xSemaphoreCreateMutex();
+    if (!frameMutex || !sdMutex || !stateMutex) {
+        Serial.println("[FATAL] Mutex create failed");
+        ESP.restart();
+    }
+
+    sdReady = initSD();
+
+    // ---- Time state recovery ----
+    if (sdReady) {
+        bool had_state = readTimeState();
+        Serial.printf("[STATE] prev: last_epoch=%lld sync_epoch=%lld "
+                      "reboots_since_sync=%lu total_boots=%lu prev_boot=%s\n",
+                      (long long)g_state.last_epoch,
+                      (long long)g_state.sync_epoch,
+                      (unsigned long)g_state.reboots_since_sync,
+                      (unsigned long)g_state.total_boots,
+                      g_state.last_boot_reason);
+        if (had_state) {
+            g_state.reboots_since_sync++;
+            g_state.total_boots++;
+            // Seed system clock with our estimate so folder naming works
+            // even without NTP
+            if (g_state.last_epoch > 0) {
+                time_t estimate = g_state.last_epoch + REBOOT_OVERHEAD_S;
+                struct timeval tv = { .tv_sec = estimate, .tv_usec = 0 };
+                settimeofday(&tv, nullptr);
+                Serial.printf("[STATE] seeded clock: ~%lld (prev + %ds)\n",
+                              (long long)estimate, REBOOT_OVERHEAD_S);
+            }
+        } else {
+            g_state.total_boots = 1;
+        }
+    }
+
+    bootFolderId = esp_random() % 100000;
+    uint64_t jitterMs = (uint64_t)(esp_random() % 3600ULL) * 1000ULL;
+    scheduledRebootMs = (uint64_t)millis() + REBOOT_INTERVAL_MS + jitterMs;
+
+//Chatgpt Debug Code
+
+Serial.println("\n[MEM] Memory diagnostics:");
+
+Serial.printf("[MEM] PSRAM detected: %s\n",
+              psramFound() ? "YES" : "NO");
+
+Serial.printf("[MEM] PSRAM total: %u KB\n",
+              (unsigned)(ESP.getPsramSize() / 1024));
+
+Serial.printf("[MEM] PSRAM free: %u KB\n",
+              (unsigned)(ESP.getFreePsram() / 1024));
+
+Serial.printf("[MEM] PSRAM largest block: %u KB\n",
+              (unsigned)(
+                  heap_caps_get_largest_free_block(
+                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                  ) / 1024
+              ));
+
+Serial.printf("[MEM] Internal heap free: %u KB\n",
+              (unsigned)(ESP.getFreeHeap() / 1024));
+
+    if (!initCamera()) {
+        Serial.println("[ERR] Camera init failed -> reboot in 10 s");
+        persistBeforeReboot("camera_init_failed");
+        delay(10000);
+        ESP.restart();
+    }
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+
+    char hostBuf[32];
+    if (strlen(DEVICE_HOSTNAME) > 0) {
+        snprintf(hostBuf, sizeof(hostBuf), "%s", DEVICE_HOSTNAME);
+    } else {
+        uint64_t mac = ESP.getEfuseMac();
+        snprintf(hostBuf, sizeof(hostBuf), "esp32cam-%04X", (uint16_t)(mac >> 32));
+    }
+    WiFi.setHostname(hostBuf);
+    Serial.printf("[SYS] Hostname: %s\n", hostBuf);
+
+#if USE_STATIC_IP
+    if (!WiFi.config(STATIC_IP, STATIC_GATEWAY, STATIC_SUBNET, STATIC_DNS1)) {
+        Serial.println("[WIFI] Static IP config failed");
+    }
+#endif
+
+#if FORCE_WPA3_PMF
+    WiFi.setMinSecurity(WIFI_AUTH_WPA3_PSK);
+    wifi_config_t wifi_cfg = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &wifi_cfg) == ESP_OK) {
+        wifi_cfg.sta.pmf_cfg.capable = true;
+        wifi_cfg.sta.pmf_cfg.required = true;
+        esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    }
+#endif
+
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    unsigned long startAttempt = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 15000) {
+        esp_task_wdt_reset();
+        delay(500);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+        String ipStr = WiFi.localIP().toString();
+        Serial.printf("[WIFI] Connected! IP: %s | HTTP: http://%s/ | Stream: http://%s:%d/\n",
+                      ipStr.c_str(), ipStr.c_str(), ipStr.c_str(), STREAM_PORT);
+        triggerNtpSync(true);
+    } else {
+        Serial.println("[WIFI] Offline at boot -> recording to SD with estimate time");
+    }
+
+    // Persist state after NTP attempt, capturing boot reason
+    if (sdReady) {
+        writeTimeState("power_on");
+    }
+
+    httpServer.on("/",         HTTP_GET, handleHttpRoot);
+    httpServer.on("/jpg",      HTTP_GET, handleHttpJpg);
+    httpServer.on("/trigger",  HTTP_GET, handleHttpTrigger);
+    httpServer.on("/status",   HTTP_GET, handleHttpStatus);
+    httpServer.begin();
+    streamServer.begin();
+
+    xTaskCreatePinnedToCore(cameraCaptureTask, "CamCapture", 8192,  NULL, 2, NULL, 1);
+    xTaskCreatePinnedToCore(streamPushTask,    "StreamPush", 8192,  NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(sdWriterTask,      "SDWriter",   10240, NULL, 1, NULL, 0);
+}
+
+// ==========================================
+// 14. LOOP
+// ==========================================
+void loop() {
+    esp_task_wdt_reset();
+    httpServer.handleClient();
+
+    uint64_t uptimeMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
+
+    // Scheduled reboot - persist state synchronously first
+    if (uptimeMs >= scheduledRebootMs) {
+        Serial.println("[SYS] 14-day scheduled maintenance reboot");
+        persistBeforeReboot("scheduled");
+        delay(200);
+        ESP.restart();
+    }
+
+    // WiFi reconnect watchdog
+    if (millis() - lastWifiCheckMs > 15000) {
+        lastWifiCheckMs = millis();
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.println("[WIFI] Reconnecting...");
+            WiFi.disconnect();
+            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        }
+    }
+
+    // NTP retry while unsynced (every 60 s)
+    if (!ntpSynced && WiFi.status() == WL_CONNECTED &&
+        (millis() - lastNtpRetryMs > 60000)) {
+        lastNtpRetryMs = millis();
+        triggerNtpSync(false);
+        markNtpSuccessFromBackground();
+    }
+
+    // Periodic NTP refresh while synced (every hour)
+    if (ntpSynced && WiFi.status() == WL_CONNECTED &&
+        (millis() - lastNtpRefreshMs > NTP_REFRESH_INTERVAL_MS)) {
+        lastNtpRefreshMs = millis();
+        triggerNtpSync(false);
+    }
+
+    // Periodic time-state checkpoint (every 5 min)
+    unsigned long nowMs = millis();
+    if (sdReady && (nowMs - lastStateWriteMs > STATE_MIN_INTERVAL_S * 1000UL)) {
+        lastStateWriteMs = nowMs;
+        writeTimeState(ntpSynced ? "ntp_active" : "ntp_unavailable");
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+}
