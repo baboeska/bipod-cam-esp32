@@ -21,8 +21,8 @@
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK SETTINGS
 // ==========================================
-const char* WIFI_SSID       = "yours";
-const char* WIFI_PASSWORD   = "yours";
+const char* WIFI_SSID       = "Yours";
+const char* WIFI_PASSWORD   = "Yours";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
@@ -54,44 +54,6 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 #define WDT_TIMEOUT_S           30
 #define REBOOT_INTERVAL_MS      (14ULL * 24ULL * 3600ULL * 1000ULL)
 
-// Timelapse interval (default 60 s)
-
-// ============================================================
-// RTC DRIFT — REFERENCE GUIDE
-// ============================================================
-// Probable time drift since the last NTP sync, assuming the
-// ESP32's internal RTC runs at ~50 ppm (typical indoors, ~20–25 °C).
-// Worst case at temperature extremes (~150 ppm) is ~3× these values.
-//
-// Drift is roughly linear between syncs, so with hourly NTP
-// refresh (NTP_REFRESH_INTERVAL_MS = 3600 s) you sit at ~0.2 s.
-// The larger values only apply if NTP stops reaching the device.
-//
-//  Time since     Probable      Wall-clock
-//  last NTP       drift         error
-//  -----------    ---------     -----------
-//    1 hour       0.18 s        180 ms   ← normal refresh interval
-//    2 hours      0.36 s        360 ms
-//    6 hours      1.08 s        1.1 s
-//   12 hours      2.16 s        2.2 s
-//   24 hours      4.32 s        4.3 s
-//    3 days      12.96 s        13 s
-//    7 days      30.2 s         30 s
-//   30 days     129.6 s         2 min 10 s   ← 2-min bound crossed
-//   90 days     388.8 s         6 min 29 s
-//
-// Practical reading:
-//   - NTP working hourly → sub-second, always.
-//   - NTP down for days  → still inside 2 minutes.
-//   - NTP down ~1 month  → crosses 2 minutes; /status reports
-//                          time_source:"estimate" so you know.
-//   - NTP down 3 months  → ~6.5 min out, still flagged estimate.
-//
-// The device never silently lies: if NTP has not synced since
-// boot, /status → time_source is "estimate" (from SD-carried
-// last_epoch) or "unset" (first boot, no state file).
-// ============================================================
-
 // Camera defaults
 #ifndef CAM_FRAMESIZE
 #define CAM_FRAMESIZE           FRAMESIZE_UXGA
@@ -100,80 +62,20 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 #define CAM_JPEG_QUALITY        12               // 0-63, lower = better
 #endif
 
-
-// ---- Timelapse ----
-// ============================================================
-// TIMELAPSE INTERVAL — REFERENCE GUIDE
-// ============================================================
-// Assumptions: FRAMESIZE_UXGA, JPEG_QUALITY 12, ~180 KB/frame
-// average (day/night mix). Usable capacity ≈ nominal × 0.92
-// (FAT32 slack + MIN_FREE_SPACE_MB reserve).
-//
-// Read this table as: "if I run for THIS LONG on THIS CARD,
-// what interval fills it?"  Longer run → longer interval.
-// Bigger card → shorter interval.
-//
-// All values in SECONDS.
-//
-//                | 2 weeks | 1 month | 3 months | 6 months | 1 year
-//   -------------+---------+---------+----------+----------+---------
-//    8 GB (7.4)  |   30    |   60    |   180    |   360    |   720
-//   16 GB (14.8) |   15    |   30    |    90    |   180    |   360
-//   32 GB (29.8) |   10*   |   15    |    45    |    90    |   180
-//   64 GB (59.6) |   10*   |   10*   |    22    |    45    |    90
-//  128 GB (119)  |   10*   |   10*   |    11    |    22    |    45
-//
-//   * = capacity allows a shorter interval, but the AI-Thinker
-//       can't sustain it (35 ms capture loop + 200 ms SD writer
-//       loop), and FAT32 file-count limits bite. ~10 s is the
-//       practical floor for this hardware.
-//
-// Sanity checks:
-//   30 s on 128 GB over 1 month  → ~15 GB used (~12%) — lots of headroom
-//   30 s on 128 GB over 3 months → ~45 GB used (~38%) — comfortable
-//   30 s on  32 GB over 1 month  → ~15 GB used (~50%) — fine
-//   30 s on   8 GB over 1 month  → ~15 GB needed, card is ~7 GB → ring buffer purges
-//
-// Current setting: 30 s — suits 128 GB over ~3 months, or
-// 32 GB over ~1 month. Conservative for 128 GB/1 month (uses
-// only ~12%), which is fine if you value headroom over density.
-// ============================================================
-
-// ============================================================
-// SD CARD TESTING & FORMATTING — REFERENCE (Linux)
-// ============================================================
-// TESTING (do this BEFORE trusting a card):
-//   Install F3:    sudo apt install f3        (or dnf/pacman)
-//   Identify card: lsblk                      (find e.g. /dev/sdb)
-//   WARNING: the following DESTROYS all data on the card.
-//   Write test:    sudo f3write /media/$USER/CARD
-//   Verify test:   sudo f3read  /media/$USER/CARD
-//   If f3read reports any corrupted sectors, the card is bad —
-//   do not use it for timelapse. A "dodgy" card that passes F3
-//   is probably fine; one that fails will silently corrupt images.
-//
-// FORMATTING (FAT32, 64 KB clusters — required for >32 GB cards):
-//   Unmount first: sudo umount /dev/sdb1
-//   Format:        sudo mkfs.fat -F 32 -s 128 -n TIMELAPSE /dev/sdb1
-//                  (-F 32 = FAT32, -s 128 = 128 sectors × 512 B = 64 KB
-//                   clusters, -n = volume label)
-//   Note: cards ≤32 GB can use default cluster size (-s omitted), but
-//   64 KB clusters are still recommended for many small JPEGs — they
-//   reduce FAT table churn at the cost of ~32 KB slack per file.
-//   For 128 GB cards, 64 KB clusters are mandatory: FAT32 with smaller
-//   clusters cannot address the full capacity.
-//
-// WINDOWS: H2testw (test) + guiformat/FAT32 Format (format, 64 KB).
-// ============================================================
-
-//Edit FALLBACK_INTERVAL_S to configure timelapse frequency.
-
-// Timelapse interval (default 30 s)
+// Timelapse interval (default 20 s)
 #ifndef FALLBACK_INTERVAL_S
-#define FALLBACK_INTERVAL_S     30
+#define FALLBACK_INTERVAL_S     20
 #endif
 #define FALLBACK_INTERVAL_MS    (FALLBACK_INTERVAL_S * 1000UL)
 
+// ==========================================
+// JPEG SAFETY LIMITS
+// ==========================================
+#define MAX_JPEG_BYTES           (512UL * 1024UL)
+#define MIN_VALID_JPEG_BYTES     512
+
+// Fixed PSRAM buffers (prevents fragmentation from realloc)
+#define JPEG_BUFFER_CAPACITY     (512UL * 1024UL)
 
 // ==========================================
 // 4. BOARD PINOUTS
@@ -234,8 +136,8 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 // 5. PERSISTENT TIME STATE (survives reboot via SD)
 // ==========================================
 #define STATE_FILE              "/bipod-state.txt"
-#define REBOOT_OVERHEAD_S       3       // tune after testing: 2-5 s typical
-#define STATE_MIN_INTERVAL_S    60     // write state file at most once per min
+#define REBOOT_OVERHEAD_S       3
+#define STATE_MIN_INTERVAL_S    60
 #define STATE_MIN_INTERVAL_MS   (STATE_MIN_INTERVAL_S * 1000UL)
 
 struct TimeState {
@@ -251,7 +153,7 @@ static SemaphoreHandle_t stateMutex = NULL;
 static unsigned long     lastStateWriteMs = 0;
 
 // ==========================================
-// 6. GLOBALS
+// 6. GLOBALS & FAST SD SPACE CACHE
 // ==========================================
 WebServer  httpServer(HTTP_PORT);
 WiFiServer streamServer(STREAM_PORT);
@@ -269,8 +171,11 @@ size_t   sdSnapLen = 0;
 size_t   sdSnapCap = 0;
 volatile bool sdSnapPending = false;
 
-bool     sdReady = false;
+volatile bool sdReady   = false;
 volatile bool sdEjected = false;   // true = user asked for safe eject; block auto-remount
+volatile uint64_t g_sdTotalBytes = 0;
+volatile uint64_t g_sdUsedBytes  = 0;
+
 bool tryRemountSD();
 bool     ntpSynced = false;
 bool     ntpSuccessSinceBoot = false;
@@ -283,7 +188,7 @@ unsigned long lastWifiCheckMs = 0;
 unsigned long lastNtpRetryMs = 0;
 unsigned long lastNtpRefreshMs = 0;
 
-char lastUsedFolder[32] = "";
+char lastUsedFolder[40] = "";
 
 static const char* STREAM_HEADER =
   "HTTP/1.1 200 OK\r\n"
@@ -294,6 +199,19 @@ static const char* FRAME_HEADER =
   "--frame\r\n"
   "Content-Type: image/jpeg\r\n"
   "Content-Length: %u\r\n\r\n";
+
+// Call ONLY when sdMutex is held (at mount or during purge calibration)
+void refreshSdSpaceCache() {
+    g_sdTotalBytes = SD_FS.totalBytes();
+    g_sdUsedBytes  = SD_FS.usedBytes();
+}
+
+uint64_t getCachedFreeMB() {
+    uint64_t tot = g_sdTotalBytes;
+    uint64_t usd = g_sdUsedBytes;
+    return (tot > usd) ? ((tot - usd) / (1024ULL * 1024ULL)) : 0;
+}
+
 
 // ==========================================
 // 7. TIME STATE PERSISTENCE
@@ -330,22 +248,35 @@ bool readTimeState() {
         g_state.last_boot_reason[sizeof(g_state.last_boot_reason) - 1] = '\0';
     }
     if (extract("last_folder", v)) {
-    strncpy(lastUsedFolder, v.c_str(), sizeof(lastUsedFolder) - 1);
-    lastUsedFolder[sizeof(lastUsedFolder) - 1] = '\0';
+        strncpy(lastUsedFolder, v.c_str(), sizeof(lastUsedFolder) - 1);
+        lastUsedFolder[sizeof(lastUsedFolder) - 1] = '\0';
     }
     return true;
 }
 
 bool writeTimeState(const char* boot_reason) {
-    if (!sdReady) return false;
-    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
+    if (!sdReady || sdEjected || !sdMutex || !stateMutex) return false;
+
+    // 1. Acquire SD bus lock first
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return false;
+    }
+    if (!sdReady || sdEjected) {
+        xSemaphoreGive(sdMutex);
+        return false;
+    }
+
+    // 2. Acquire state lock second
+    if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        xSemaphoreGive(sdMutex);
+        return false;
+    }
 
     time_t now_epoch = 0;
     struct tm timeinfo;
     if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
         now_epoch = mktime(&timeinfo);
     }
-    // If we have no NTP and only an approximation, carry it forward
     if (now_epoch == 0 && g_state.last_epoch > 0) {
         now_epoch = g_state.last_epoch + REBOOT_OVERHEAD_S;
     }
@@ -372,7 +303,6 @@ bool writeTimeState(const char* boot_reason) {
         (unsigned long)g_state.total_boots,
         boot_reason ? boot_reason : "unknown",
         lastUsedFolder);
-        
 
     char tmp[48];
     snprintf(tmp, sizeof(tmp), "%s.tmp", STATE_FILE);
@@ -388,19 +318,10 @@ bool writeTimeState(const char* boot_reason) {
     if (ok) {
         g_state.last_epoch = now_epoch;
     }
-    xSemaphoreGive(stateMutex);
-    return ok;
-}
 
-time_t approximateEpoch() {
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
-        return mktime(&timeinfo);
-    }
-    if (g_state.last_epoch > 0) {
-        return g_state.last_epoch + REBOOT_OVERHEAD_S;
-    }
-    return 0;
+    xSemaphoreGive(stateMutex);
+    xSemaphoreGive(sdMutex);
+    return ok;
 }
 
 void persistBeforeReboot(const char* reason) {
@@ -439,8 +360,6 @@ void triggerNtpSync(bool waitBriefly) {
 }
 
 void markNtpSuccessFromBackground() {
-    // Called when getLocalTime() returns a real time after being unsynced.
-    // The system NTP library syncs silently, so we detect success lazily.
     if (!ntpSynced) {
         struct tm timeinfo;
         if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
@@ -462,7 +381,7 @@ void markNtpSuccessFromBackground() {
 void handleHttpRoot() {
     String ip = WiFi.localIP().toString();
     String html =
-                "<!DOCTYPE html><html><head><title>Bipod-Cam</title>"
+        "<!DOCTYPE html><html><head><title>Bipod-Cam</title>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<style>body{font-family:sans-serif;background:#111;color:#eee;padding:16px}"
         "img{max-width:100%;border:1px solid #333;border-radius:6px}"
@@ -476,14 +395,11 @@ void handleHttpRoot() {
         "<a href='/trigger'>/trigger</a> | "
         "<a href='/status'>/status</a> | "
         "<a href='http://" + ip + ":" + String(STREAM_PORT) + "/'>:" + String(STREAM_PORT) + " (MJPEG)</a></p>"
-
         "<h3>SD Card</h3>"
         "<button onclick=\"act('/eject')\">Safe Eject</button>"
         "<button onclick=\"act('/remount')\">Remount</button>"
         "<div id='msg'></div>"
-
         "<img src='http://" + ip + ":" + String(STREAM_PORT) + "/' alt='Live Stream'/>"
-
         "<script>"
         "async function act(u){"
         "  document.getElementById('msg').textContent='working...';"
@@ -542,12 +458,12 @@ void handleHttpStatus() {
         if (activeClients[i] && activeClients[i].connected()) connectedClients++;
     }
 
+    // Reads cached space directly from RAM (no 128GB FAT table scan or bus collision)
     uint64_t totalMB = 0;
     uint64_t freeMB  = 0;
     if (sdReady) {
-        totalMB = (uint64_t)SD_FS.totalBytes() / (1024ULL * 1024ULL);
-        uint64_t usedMB = (uint64_t)SD_FS.usedBytes() / (1024ULL * 1024ULL);
-        freeMB = (totalMB > usedMB) ? (totalMB - usedMB) : 0;
+        totalMB = g_sdTotalBytes / (1024ULL * 1024ULL);
+        freeMB  = getCachedFreeMB();
     }
 
     char timeBuf[32] = "unsynced";
@@ -629,17 +545,20 @@ void handleHttpEject() {
         return;
     }
 
-    // 1. Stop new writes being queued
     sdEjected = true;
 
-    // 2. Wait for the writer task to finish any in-flight write.
-    //    It holds sdMutex while writing; grabbing it guarantees the write
-    //    is complete (or that we wait for it).
     bool drained = false;
-    for (int i = 0; i < 20; i++) {          // up to ~2 s
+    for (int i = 0; i < 20; i++) {
         if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            // Also wait out a queued snapshot so we don't drop one mid-write
             if (!sdSnapPending) {
+                sdReady = false;
+                g_sdTotalBytes = 0;
+                g_sdUsedBytes  = 0;
+#if defined(BOARD_AI_THINKER)
+                SD_MMC.end();
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+                SD.end();
+#endif
                 xSemaphoreGive(sdMutex);
                 drained = true;
                 break;
@@ -656,16 +575,7 @@ void handleHttpEject() {
         return;
     }
 
-    // 3. Unmount. Flushes FAT metadata and powers down the SD interface.
-#if defined(BOARD_AI_THINKER)
-    SD_MMC.end();
-#elif defined(BOARD_XIAO_ESP32S3_SENSE)
-    SD.end();
-#endif
-
-    sdReady = false;
     Serial.println("[SD] Safe eject complete — card can be removed");
-
     httpServer.send(200, "application/json",
                     "{\"ejected\":true,\"note\":\"card can be removed now\"}");
 }
@@ -673,14 +583,12 @@ void handleHttpEject() {
 void handleHttpRemount() {
     httpServer.sendHeader("Access-Control-Allow-Origin", "*");
 
-    // Clear the eject flag so the monitor/helper will actually try.
     sdEjected = false;
-    sdReady   = false;          // force a fresh mount attempt
+    sdReady   = false;
 
     bool ok = tryRemountSD();
     if (ok) {
-        httpServer.send(200, "application/json",
-                        "{\"remounted\":true}");
+        httpServer.send(200, "application/json", "{\"remounted\":true}");
     } else {
         httpServer.send(503, "application/json",
                         "{\"remounted\":false,\"note\":\"no card or mount failed\"}");
@@ -703,15 +611,21 @@ bool initSD() {
         return false;
     }
 #endif
-    uint64_t totalMB = (uint64_t)SD_FS.totalBytes() / (1024ULL * 1024ULL);
-    uint64_t usedMB  = (uint64_t)SD_FS.usedBytes()  / (1024ULL * 1024ULL);
-    uint64_t freeMB  = (totalMB > usedMB) ? (totalMB - usedMB) : 0;
+    refreshSdSpaceCache();
+    uint64_t totalMB = g_sdTotalBytes / (1024ULL * 1024ULL);
+    uint64_t freeMB  = getCachedFreeMB();
     Serial.printf("[SD] Mounted! Total: %llu MB, Free: %llu MB\n",
                   (unsigned long long)totalMB,
                   (unsigned long long)freeMB);
+
     if (totalMB < 100) {
         Serial.println("[SD] WARNING: card reports < 100 MB. If this is a large card, "
-                       "reformat FAT32 with 64K clusters (mkfs.fat -F 32 -s 64).");
+                       "reformat FAT32 with 64K clusters (mkfs.fat -F 32 -s 128).");
+    }
+
+    // Create /unsynced parent folder so offline boot folders never exhaust root FAT32 entries
+    if (!SD_FS.exists("/unsynced")) {
+        SD_FS.mkdir("/unsynced");
     }
 
     // Sweep any leftover .tmp files from a previous interrupted write
@@ -734,41 +648,50 @@ bool initSD() {
     return true;
 }
 
+static void collectFoldersIn(const char* parentPath, const char* activeBootFolder, std::vector<String>& out) {
+    File parent = SD_FS.open(parentPath);
+    if (!parent || !parent.isDirectory()) return;
+    String prefix = (strcmp(parentPath, "/") == 0) ? "/" : (String(parentPath) + "/");
+
+    File entry = parent.openNextFile();
+    while (entry) {
+        if (entry.isDirectory()) {
+            String name = String(entry.name());
+            if (!name.startsWith("/")) name = prefix + name;
+            bool protectedFolder = (
+                name == "/System Volume Information" ||
+                name == "/unsynced" ||
+                name == String(activeBootFolder) ||
+                name == String(lastUsedFolder)
+            );
+            if (!protectedFolder) out.push_back(name);
+        }
+        entry.close();
+        entry = parent.openNextFile();
+    }
+    parent.close();
+}
+
 void enforceRingBuffer() {
     if (!sdReady) return;
-    uint64_t totalMB = (uint64_t)SD_FS.totalBytes() / (1024ULL * 1024ULL);
-    uint64_t usedMB  = (uint64_t)SD_FS.usedBytes()  / (1024ULL * 1024ULL);
-    uint64_t freeMB  = (totalMB > usedMB) ? (totalMB - usedMB) : 0;
+    if (getCachedFreeMB() > MIN_FREE_SPACE_MB) return;
+
+    // Re-calibrate against the actual FAT table once we're near the threshold
+    refreshSdSpaceCache();
+    uint64_t freeMB = getCachedFreeMB();
     if (freeMB > MIN_FREE_SPACE_MB) return;
 
-    // Delete until we have 4x the trigger threshold free (one pass, no churn)
     const uint64_t targetFreeMB = (uint64_t)MIN_FREE_SPACE_MB * 4;
     int safety = 10;
 
     while (freeMB < targetFreeMB && safety-- > 0) {
-        char bootFolder[24];
-        snprintf(bootFolder, sizeof(bootFolder), "/boot_%05lu",
+        char bootFolder[36];
+        snprintf(bootFolder, sizeof(bootFolder), "/unsynced/boot_%05lu",
                  (unsigned long)bootFolderId);
 
         std::vector<String> candidates;
-        File root = SD_FS.open("/");
-        if (!root || !root.isDirectory()) return;
-        File entry = root.openNextFile();
-        while (entry) {
-            if (entry.isDirectory()) {
-                String name = String(entry.name());
-                if (!name.startsWith("/")) name = "/" + name;
-                bool protectedFolder = (
-                    name == "/System Volume Information" ||
-                    name == String(bootFolder) ||
-                    name == String(lastUsedFolder)
-                );
-                if (!protectedFolder) candidates.push_back(name);
-            }
-            entry.close();
-            entry = root.openNextFile();
-        }
-        root.close();
+        collectFoldersIn("/", bootFolder, candidates);
+        collectFoldersIn("/unsynced", bootFolder, candidates);
 
         if (candidates.empty()) {
             Serial.println("[SD] Low space but no deletable folders found");
@@ -786,8 +709,13 @@ void enforceRingBuffer() {
         while (f) {
             String fname = String(f.name());
             String fPath = fname.startsWith("/") ? fname : (oldestDir + "/" + fname);
-            toDelete.push_back(fPath);
+            size_t fSize = f.size();
             f.close();
+            toDelete.push_back(fPath);
+
+            uint64_t aligned = ((uint64_t)fSize + 65535ULL) & ~65535ULL;
+            g_sdUsedBytes = (g_sdUsedBytes > aligned) ? (g_sdUsedBytes - aligned) : 0;
+
             f = dir.openNextFile();
         }
         dir.close();
@@ -798,10 +726,7 @@ void enforceRingBuffer() {
         }
         SD_FS.rmdir(oldestDir);
 
-        // Recompute free space for the loop condition
-        totalMB = (uint64_t)SD_FS.totalBytes() / (1024ULL * 1024ULL);
-        usedMB  = (uint64_t)SD_FS.usedBytes()  / (1024ULL * 1024ULL);
-        freeMB  = (totalMB > usedMB) ? (totalMB - usedMB) : 0;
+        freeMB = getCachedFreeMB();
     }
 }
 
@@ -809,29 +734,41 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     if (!sdReady || !buf || len == 0) return;
     enforceRingBuffer();
 
-    char folderPath[32];
+    char folderPath[40];
     char filePath[96];
     struct tm timeinfo;
 
     if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
-        // We have SOME time - either NTP or estimate. Use date folder either way.
         snprintf(folderPath, sizeof(folderPath), "/%04d-%02d-%02d",
                  timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
-        if (!SD_FS.exists(folderPath)) SD_FS.mkdir(folderPath);
+        if (!SD_FS.exists(folderPath)) {
+            if (!SD_FS.mkdir(folderPath)) {
+                Serial.printf("[SD] mkdir failed: %s\n", folderPath);
+                sdReady = false;
+                return;
+            }
+        }
         snprintf(filePath, sizeof(filePath), "%s/%02d-%02d-%02d_%04lu.jpg",
                  folderPath, timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
                  (unsigned long)(millis() % 10000));
     } else {
-        snprintf(folderPath, sizeof(folderPath), "/boot_%05lu",
+        if (!SD_FS.exists("/unsynced")) SD_FS.mkdir("/unsynced");
+        snprintf(folderPath, sizeof(folderPath), "/unsynced/boot_%05lu",
                  (unsigned long)bootFolderId);
-        if (!SD_FS.exists(folderPath)) SD_FS.mkdir(folderPath);
+        if (!SD_FS.exists(folderPath)) {
+            if (!SD_FS.mkdir(folderPath)) {
+                Serial.printf("[SD] mkdir failed: %s\n", folderPath);
+                sdReady = false;
+                return;
+            }
+        }
         snprintf(filePath, sizeof(filePath), "%s/img_%06lu.jpg",
                  folderPath, (unsigned long)snapCount++);
     }
     strncpy(lastUsedFolder, folderPath, sizeof(lastUsedFolder) - 1);
     lastUsedFolder[sizeof(lastUsedFolder) - 1] = '\0';
 
-    char tmpPath[100];
+    char tmpPath[104];
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", filePath);
 
     File file = SD_FS.open(tmpPath, FILE_WRITE);
@@ -855,24 +792,25 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
         sdReady = false;
         return;
     }
+
+    // Update cached usage in RAM (rounded up to 64KB cluster size)
+    g_sdUsedBytes += ((uint64_t)len + 65535ULL) & ~65535ULL;
     totalSavedSnaps++;
 }
 
-// Attempt to (re)mount the SD card. Returns true on success.
-// Safe to call repeatedly; cheap when already mounted.
 bool tryRemountSD() {
-    if (sdEjected) return false;   // ← new guard: user wants the card out
+    if (sdEjected) return false;
     if (sdReady) return true;
 
-    // Debounce: only try every ~3 s
-    static unsigned long lastAttempt = 0;
-    if (millis() - lastAttempt < 3000) return false;
-    lastAttempt = millis();
-
-    Serial.println("[SD] Attempting (re)mount...");
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return false;
+    }
+    if (sdReady || sdEjected) {
+        xSemaphoreGive(sdMutex);
+        return sdReady;
+    }
 
 #if defined(BOARD_AI_THINKER)
-    // SD_MMC.begin() is safe to call again; it tears down and re-inits.
     SD_MMC.end();
     bool ok = SD_MMC.begin("/sdcard", true);
 #elif defined(BOARD_XIAO_ESP32S3_SENSE)
@@ -880,32 +818,41 @@ bool tryRemountSD() {
     bool ok = SD.begin(SD_CS_PIN, SPI, 40000000);
 #endif
     if (!ok) {
-        Serial.println("[SD] Remount failed");
+        xSemaphoreGive(sdMutex);
         return false;
     }
 
-    // Verify the card actually responds (some wedged cards "mount" then fail)
-    uint64_t total = SD_FS.totalBytes();
-    if (total < 100ULL * 1024ULL * 1024ULL) {
-        Serial.printf("[SD] Remount looked OK but total=%llu B — treating as failed\n",
-                      (unsigned long long)total);
+    refreshSdSpaceCache();
+    if (g_sdTotalBytes < 100ULL * 1024ULL * 1024ULL) {
+        Serial.printf("[SD] Mount looked OK but total=%llu B — ignoring\n",
+                      (unsigned long long)g_sdTotalBytes);
+#if defined(BOARD_AI_THINKER)
+        SD_MMC.end();
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+        SD.end();
+#endif
+        g_sdTotalBytes = 0;
+        g_sdUsedBytes  = 0;
+        xSemaphoreGive(sdMutex);
         return false;
     }
 
-    // Fresh mount — reload persistent state so last_folder / last_epoch
-    // reflect whatever card is now inserted.
+    if (!SD_FS.exists("/unsynced")) {
+        SD_FS.mkdir("/unsynced");
+    }
+
     sdReady = true;
+    xSemaphoreGive(sdMutex);
+
     readTimeState();
+    lastTimelapseQueueMs = 0; // Trigger first snapshot immediately
 
-    Serial.printf("[SD] Remounted. Total=%llu MB, Free=%llu MB\n",
-                  (unsigned long long)(total / (1024ULL * 1024ULL)),
-                  (unsigned long long)((total - SD_FS.usedBytes()) / (1024ULL * 1024ULL)));
+    Serial.printf("[SD] Card detected & mounted! Total=%llu MB, Free=%llu MB\n",
+                  (unsigned long long)(g_sdTotalBytes / (1024ULL * 1024ULL)),
+                  (unsigned long long)getCachedFreeMB());
 
-    sdReady = true;
     return true;
 }
-
-
 
 // ==========================================
 // 11. CAMERA INIT
@@ -931,16 +878,15 @@ bool initCamera() {
     config.pin_sccb_scl = SIOC_GPIO_NUM;
     config.pin_pwdn     = PWDN_GPIO_NUM;
     config.pin_reset    = RESET_GPIO_NUM;
-    config.frame_size = CAM_FRAMESIZE;
+    config.frame_size   = CAM_FRAMESIZE;
     config.xclk_freq_hz = 17000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.jpeg_quality = CAM_JPEG_QUALITY;
-    config.fb_count     = 2;           
+    config.fb_count     = 2;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
     esp_err_t err = esp_camera_init(&config);
-
     if (err != ESP_OK) {
         Serial.printf("[CAM] Init failed: 0x%x\n", err);
         return false;
@@ -949,12 +895,10 @@ bool initCamera() {
     Serial.println("[CAM] Initialisation successful");
 
     sensor_t* s = esp_camera_sensor_get();
-
     if (s) {
         Serial.printf("[CAM] Sensor PID: 0x%04X\n", s->id.PID);
         Serial.printf("[CAM] Sensor VER: 0x%04X\n", s->id.VER);
-        Serial.printf("[CAM] Sensor MID: 0x%02X%02X\n",
-              s->id.MIDH, s->id.MIDL);
+        Serial.printf("[CAM] Sensor MID: 0x%02X%02X\n", s->id.MIDH, s->id.MIDL);
 
         if (s->id.PID == OV5640_PID) {
             s->set_brightness(s, 1);
@@ -967,19 +911,44 @@ bool initCamera() {
     return true;
 }
 
+bool isValidJpeg(const uint8_t* buf, size_t len) {
+    if (!buf) return false;
+    if (len < MIN_VALID_JPEG_BYTES || len > MAX_JPEG_BYTES) return false;
+    if (buf[0] != 0xFF || buf[1] != 0xD8) return false;
+    if (buf[len - 2] != 0xFF || buf[len - 1] != 0xD9) return false;
+    return true;
+}
 
 // ==========================================
 // 12. FREERTOS TASKS
 // ==========================================
 void cameraCaptureTask(void* pvParameters) {
     esp_task_wdt_add(NULL);
+    uint32_t consecutiveCameraFailures = 0;
+
     while (true) {
         camera_fb_t* fb = esp_camera_fb_get();
+        if (fb && !isValidJpeg(fb->buf, fb->len)) {
+            Serial.printf("[CAM] Invalid JPEG discarded (%u bytes)\n", (unsigned)fb->len);
+            esp_camera_fb_return(fb);
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
         if (!fb) {
+            consecutiveCameraFailures++;
+            if (consecutiveCameraFailures > 120) {
+                Serial.println("[CAM] Capture stalled, rebooting");
+                persistBeforeReboot("camera_capture_stalled");
+                delay(200);
+                ESP.restart();
+            }
             esp_task_wdt_reset();
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
+
+        consecutiveCameraFailures = 0;
         esp_task_wdt_reset();
 
         // 1. Publish to shared buffer
@@ -1021,9 +990,7 @@ void cameraCaptureTask(void* pvParameters) {
     }
 }
 
-
 void streamPushTask(void* pvParameters) {
-
     struct ClientTxState {
         bool sending = false;
         size_t headerOffset = 0;
@@ -1058,79 +1025,50 @@ void streamPushTask(void* pvParameters) {
     Serial.println("[STREAM] Chunked streaming task started");
 
     while (true) {
-
-        // ------------------------------------------
-        // 1. ACCEPT NEW CLIENTS
-        // ------------------------------------------
-
         if (streamServer.hasClient()) {
-
             WiFiClient newClient = streamServer.available();
             bool placed = false;
 
             for (int i = 0; i < MAX_CLIENTS; i++) {
-
                 if (!activeClients[i] || !activeClients[i].connected()) {
-
-                    if (activeClients[i]) {
-                        activeClients[i].stop();
-                    }
-
+                    if (activeClients[i]) activeClients[i].stop();
                     tx[i] = ClientTxState();
 
                     activeClients[i] = newClient;
                     activeClients[i].setNoDelay(true);
 
                     size_t headerSize = strlen(STREAM_HEADER);
-
                     size_t sent = activeClients[i].write(
                         (const uint8_t*)STREAM_HEADER,
                         headerSize
                     );
 
                     if (sent != headerSize) {
-                        Serial.printf(
-                            "[STREAM] Client %d: HTTP header failed\n", i
-                        );
+                        Serial.printf("[STREAM] Client %d: HTTP header failed\n", i);
                         activeClients[i].stop();
                     } else {
-                        Serial.printf(
-                            "[STREAM] Client %d connected\n", i
-                        );
+                        Serial.printf("[STREAM] Client %d connected\n", i);
                         placed = true;
                     }
-
                     break;
                 }
             }
 
-            if (!placed) {
-                newClient.stop();
-            }
+            if (!placed) newClient.stop();
         }
-
-        // ------------------------------------------
-        // 2. CHECK CONNECTED CLIENTS
-        // ------------------------------------------
 
         bool anyClient = false;
         bool allIdle = true;
 
         for (int i = 0; i < MAX_CLIENTS; i++) {
-
             if (!activeClients[i]) continue;
-
             if (!activeClients[i].connected()) {
                 activeClients[i].stop();
                 tx[i] = ClientTxState();
                 continue;
             }
-
             anyClient = true;
-
-            if (tx[i].sending) {
-                allIdle = false;
-            }
+            if (tx[i].sending) allIdle = false;
         }
 
         if (!anyClient || WiFi.status() != WL_CONNECTED) {
@@ -1138,27 +1076,18 @@ void streamPushTask(void* pvParameters) {
             continue;
         }
 
-        // ------------------------------------------
-        // 3. UPDATE SHARED JPEG SNAPSHOT
-        // Only replace when all clients are idle.
-        // ------------------------------------------
-
         if (allIdle && frameMutex != NULL) {
-
             if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
-
                 if (frameCounter != currentFrameId &&
                     sharedJpegLen > 0 &&
                     sharedJpegBuf != NULL) {
 
                     if (sharedJpegLen > localCap) {
-
                         uint8_t* nb = (uint8_t*)heap_caps_realloc(
                             localCopy,
                             sharedJpegLen + 2048,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
                         );
-
                         if (nb) {
                             localCopy = nb;
                             localCap = sharedJpegLen + 2048;
@@ -1166,36 +1095,21 @@ void streamPushTask(void* pvParameters) {
                     }
 
                     if (localCopy && sharedJpegLen <= localCap) {
-
-                        memcpy(
-                            localCopy,
-                            sharedJpegBuf,
-                            sharedJpegLen
-                        );
-
+                        memcpy(localCopy, sharedJpegBuf, sharedJpegLen);
                         localLen = sharedJpegLen;
                         currentFrameId = frameCounter;
                     }
                 }
-
                 xSemaphoreGive(frameMutex);
             }
         }
 
-        // ------------------------------------------
-        // 4. PROCESS EACH CLIENT INDEPENDENTLY
-        // ------------------------------------------
-
         for (int i = 0; i < MAX_CLIENTS; i++) {
-
             WiFiClient& client = activeClients[i];
             ClientTxState& state = tx[i];
 
-            if (!client || !client.connected()) {
-                continue;
-            }
+            if (!client || !client.connected()) continue;
 
-            // Start sending the current snapshot.
             if (!state.sending && localLen > 0 &&
                 state.frameId != currentFrameId &&
                 currentFrameId != 0) {
@@ -1207,8 +1121,7 @@ void streamPushTask(void* pvParameters) {
                     (unsigned)localLen
                 );
 
-                if (hdrLen <= 0 ||
-                    (size_t)hdrLen >= sizeof(state.header)) {
+                if (hdrLen <= 0 || (size_t)hdrLen >= sizeof(state.header)) {
                     client.stop();
                     state = ClientTxState();
                     continue;
@@ -1223,169 +1136,118 @@ void streamPushTask(void* pvParameters) {
                 state.sending = true;
             }
 
-            if (!state.sending) {
-                continue;
-            }
+            if (!state.sending) continue;
 
-            // Disconnect clients that stop accepting data.
-            if (millis() - state.lastProgressMs >
-                CLIENT_TIMEOUT_MS) {
-
-                Serial.printf(
-                    "[STREAM] Client %d timed out\n", i
-                );
-
+            if (millis() - state.lastProgressMs > CLIENT_TIMEOUT_MS) {
+                Serial.printf("[STREAM] Client %d timed out\n", i);
                 client.stop();
                 state = ClientTxState();
                 continue;
             }
-
-            // --------------------------------------
-            // Select the next segment to transmit.
-            // --------------------------------------
 
             const uint8_t* data = NULL;
             size_t remaining = 0;
             uint8_t segment = 0;
 
             if (state.headerOffset < state.headerLen) {
-
-                data = (const uint8_t*)state.header;
-                data += state.headerOffset;
-
+                data = (const uint8_t*)state.header + state.headerOffset;
                 remaining = state.headerLen - state.headerOffset;
                 segment = 1;
-
             } else if (state.jpegOffset < localLen) {
-
                 data = localCopy + state.jpegOffset;
-
                 remaining = localLen - state.jpegOffset;
                 segment = 2;
-
             } else if (state.tailOffset < TAIL_LEN) {
-
-                data = (const uint8_t*)FRAME_TAIL;
-                data += state.tailOffset;
-
+                data = (const uint8_t*)FRAME_TAIL + state.tailOffset;
                 remaining = TAIL_LEN - state.tailOffset;
                 segment = 3;
-
             } else {
-
-                // Entire frame successfully queued.
                 state.sending = false;
-
-                Serial.printf(
-                    "[STREAM] Client %d sent frame %lu (%u bytes)\n",
-                    i,
-                    (unsigned long)state.frameId,
-                    (unsigned)localLen
-                );
-
                 continue;
             }
 
-            // --------------------------------------
-            // SEND A SMALL CHUNK
-            // --------------------------------------
-
-            size_t chunk = remaining;
-
-            if (chunk > CHUNK_SIZE) {
-              chunk = CHUNK_SIZE;
-            }
-
+            size_t chunk = (remaining > CHUNK_SIZE) ? CHUNK_SIZE : remaining;
             size_t written = client.write(data, chunk);
 
             if (written > 0) {
-
                 state.lastProgressMs = millis();
-
-                if (segment == 1) {
-                    state.headerOffset += written;
-                }
-                else if (segment == 2) {
-                    state.jpegOffset += written;
-                }
-                else if (segment == 3) {
-                    state.tailOffset += written;
-                }
+                if (segment == 1) state.headerOffset += written;
+                else if (segment == 2) state.jpegOffset += written;
+                else if (segment == 3) state.tailOffset += written;
             }
         }
 
-        // Give the Wi-Fi stack and other tasks time to run.
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
 
-
-
 void sdWriterTask(void* pvParameters) {
+    esp_task_wdt_add(NULL);
+
     while (true) {
-        if (sdSnapPending) {
+        esp_task_wdt_reset();
+
+        if (sdSnapPending && !sdEjected) {
             if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-                if (sdSnapPending && sdSnapBuf && sdSnapLen > 0) {
+                if (sdSnapPending && sdSnapBuf && sdSnapLen > 0 && sdReady && !sdEjected) {
                     writeSnapshotToSD(sdSnapBuf, sdSnapLen);
-                    sdSnapPending = false;
+
+                    if (!sdReady) {
+#if defined(BOARD_AI_THINKER)
+                        SD_MMC.end();
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+                        SD.end();
+#endif
+                        g_sdTotalBytes = 0;
+                        g_sdUsedBytes  = 0;
+                    }
                 }
+                sdSnapPending = false;
                 xSemaphoreGive(sdMutex);
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(200));
+
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
 void sdMonitorTask(void* pvParameters) {
     esp_task_wdt_add(NULL);
-    int consecutiveFailures = 0;
+    bool loggedNoCard = false;
 
     while (true) {
         esp_task_wdt_reset();
 
-        if (!sdReady) {                          // ← outer if
+        if (!sdReady) {
             if (tryRemountSD()) {
-                consecutiveFailures = 0;
-            } else {
-                consecutiveFailures++;
-                if (consecutiveFailures >= 5) {
-                    consecutiveFailures = 0;
-
-                    // Cap reboot-recovery attempts...
-                    static int rebootAttempts = 0;
-                    static unsigned long lastRebootMs = 0;
-
-                    if (millis() - lastRebootMs > 3600UL * 1000UL) {
-                        rebootAttempts = 0;
-                    }
-
-                    if (rebootAttempts < 3) {
-                        rebootAttempts++;
-                        lastRebootMs = millis();
-                        Serial.printf("[SD] Reboot recovery attempt %d/3\n", rebootAttempts);
-                        persistBeforeReboot("sd_remount_failed");
-                        delay(200);
-                        ESP.restart();
-                    } else {
-                        Serial.println("[SD] Reboot cap reached — staying up with sdReady=false");
-                        Serial.println("[SD] Insert a good card and hit /remount, or power cycle.");
-                        vTaskDelay(pdMS_TO_TICKS(30000));
-                    }
-                }                                 // ← closes `if (consecutiveFailures >= 5)`
-            }                                     // ← closes `else` of `if (tryRemountSD())`
-        } else {                                  // ← outer `else` of `if (!sdReady)`
-            // Periodic liveness check: if the card was pulled, totalBytes
-            // will drop to 0 or the filesystem call will fail.
-            if (SD_FS.totalBytes() == 0) {
-                Serial.println("[SD] Card disappeared (totalBytes=0)");
-                sdReady = false;
-                consecutiveFailures = 0;
+                loggedNoCard = false;
+            } else if (!loggedNoCard && !sdEjected) {
+                Serial.println("[SD] No card present — streaming only, polling every 2.5s...");
+                loggedNoCard = true;
+            }
+        } else {
+            // Fast liveness check: totalBytes() reads boot sector in <1ms (no FAT scan)
+            if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+                if (SD_FS.totalBytes() == 0) {
+                    Serial.println("[SD] Card removed unexpectedly — pausing timelapse");
+                    sdReady = false;
+                    loggedNoCard = false;
+                    g_sdTotalBytes = 0;
+                    g_sdUsedBytes  = 0;
+#if defined(BOARD_AI_THINKER)
+                    SD_MMC.end();
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+                    SD.end();
+#endif
+                }
+                xSemaphoreGive(sdMutex);
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        vTaskDelay(pdMS_TO_TICKS(2500));
     }
 }
+
 
 // ==========================================
 // 13. SETUP
@@ -1421,7 +1283,6 @@ void setup() {
 
     sdReady = initSD();
 
-    // ---- Time state recovery ----
     if (sdReady) {
         bool had_state = readTimeState();
         Serial.printf("[STATE] prev: last_epoch=%lld sync_epoch=%lld "
@@ -1434,8 +1295,6 @@ void setup() {
         if (had_state) {
             g_state.reboots_since_sync++;
             g_state.total_boots++;
-            // Seed system clock with our estimate so folder naming works
-            // even without NTP
             if (g_state.last_epoch > 0) {
                 time_t estimate = g_state.last_epoch + REBOOT_OVERHEAD_S;
                 struct timeval tv = { .tv_sec = estimate, .tv_usec = 0 };
@@ -1452,28 +1311,13 @@ void setup() {
     uint64_t jitterMs = (uint64_t)(esp_random() % 3600ULL) * 1000ULL;
     scheduledRebootMs = (uint64_t)millis() + REBOOT_INTERVAL_MS + jitterMs;
 
-//Chatgpt Debug Code
-
-Serial.println("\n[MEM] Memory diagnostics:");
-
-Serial.printf("[MEM] PSRAM detected: %s\n",
-              psramFound() ? "YES" : "NO");
-
-Serial.printf("[MEM] PSRAM total: %u KB\n",
-              (unsigned)(ESP.getPsramSize() / 1024));
-
-Serial.printf("[MEM] PSRAM free: %u KB\n",
-              (unsigned)(ESP.getFreePsram() / 1024));
-
-Serial.printf("[MEM] PSRAM largest block: %u KB\n",
-              (unsigned)(
-                  heap_caps_get_largest_free_block(
-                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
-                  ) / 1024
-              ));
-
-Serial.printf("[MEM] Internal heap free: %u KB\n",
-              (unsigned)(ESP.getFreeHeap() / 1024));
+    Serial.println("\n[MEM] Memory diagnostics:");
+    Serial.printf("[MEM] PSRAM detected: %s\n", psramFound() ? "YES" : "NO");
+    Serial.printf("[MEM] PSRAM total: %u KB\n", (unsigned)(ESP.getPsramSize() / 1024));
+    Serial.printf("[MEM] PSRAM free: %u KB\n", (unsigned)(ESP.getFreePsram() / 1024));
+    Serial.printf("[MEM] PSRAM largest block: %u KB\n",
+                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024));
+    Serial.printf("[MEM] Internal heap free: %u KB\n", (unsigned)(ESP.getFreeHeap() / 1024));
 
     if (!initCamera()) {
         Serial.println("[ERR] Camera init failed -> reboot in 10 s");
@@ -1526,24 +1370,23 @@ Serial.printf("[MEM] Internal heap free: %u KB\n",
         Serial.println("[WIFI] Offline at boot -> recording to SD with estimate time");
     }
 
-    // Persist state after NTP attempt, capturing boot reason
     if (sdReady) {
         writeTimeState("power_on");
     }
 
-    httpServer.on("/",         HTTP_GET, handleHttpRoot);
-    httpServer.on("/jpg",      HTTP_GET, handleHttpJpg);
-    httpServer.on("/trigger",  HTTP_GET, handleHttpTrigger);
-    httpServer.on("/status",   HTTP_GET, handleHttpStatus);
-    httpServer.on("/eject",    HTTP_GET, handleHttpEject);      // ← add here
-    httpServer.on("/remount",  HTTP_GET, handleHttpRemount);    // ← add here
+    httpServer.on("/",        HTTP_GET, handleHttpRoot);
+    httpServer.on("/jpg",     HTTP_GET, handleHttpJpg);
+    httpServer.on("/trigger", HTTP_GET, handleHttpTrigger);
+    httpServer.on("/status",  HTTP_GET, handleHttpStatus);
+    httpServer.on("/eject",   HTTP_GET, handleHttpEject);
+    httpServer.on("/remount", HTTP_GET, handleHttpRemount);
     httpServer.begin();
     streamServer.begin();
 
     xTaskCreatePinnedToCore(cameraCaptureTask, "CamCapture", 8192,  NULL, 2, NULL, 1);
     xTaskCreatePinnedToCore(streamPushTask,    "StreamPush", 8192,  NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(sdWriterTask,      "SDWriter",   10240, NULL, 1, NULL, 0);
-    xTaskCreatePinnedToCore(sdMonitorTask, "SDMonitor", 4096, NULL, 1, NULL, 0);
+    xTaskCreatePinnedToCore(sdMonitorTask,     "SDMonitor",  4096,  NULL, 1, NULL, 0);
 }
 
 // ==========================================
@@ -1555,7 +1398,6 @@ void loop() {
 
     uint64_t uptimeMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
 
-    // Scheduled reboot - persist state synchronously first
     if (uptimeMs >= scheduledRebootMs) {
         Serial.println("[SYS] 14-day scheduled maintenance reboot");
         persistBeforeReboot("scheduled");
@@ -1563,7 +1405,6 @@ void loop() {
         ESP.restart();
     }
 
-    // WiFi reconnect watchdog
     if (millis() - lastWifiCheckMs > 15000) {
         lastWifiCheckMs = millis();
         if (WiFi.status() != WL_CONNECTED) {
@@ -1573,7 +1414,6 @@ void loop() {
         }
     }
 
-    // NTP retry while unsynced (every 60 s)
     if (!ntpSynced && WiFi.status() == WL_CONNECTED &&
         (millis() - lastNtpRetryMs > 60000)) {
         lastNtpRetryMs = millis();
@@ -1581,19 +1421,18 @@ void loop() {
         markNtpSuccessFromBackground();
     }
 
-    // Periodic NTP refresh while synced (every hour)
     if (ntpSynced && WiFi.status() == WL_CONNECTED &&
         (millis() - lastNtpRefreshMs > NTP_REFRESH_INTERVAL_MS)) {
         lastNtpRefreshMs = millis();
         triggerNtpSync(false);
     }
 
-    // Periodic time-state checkpoint deffered if jpeg write is queued
     unsigned long nowMs = millis();
     if (sdReady && !sdSnapPending &&
         (nowMs - lastStateWriteMs > STATE_MIN_INTERVAL_MS)) {
-        lastStateWriteMs = nowMs;
-        writeTimeState(ntpSynced ? "ntp_active" : "ntp_unavailable");
+        if (writeTimeState(ntpSynced ? "ntp_active" : "ntp_unavailable")) {
+            lastStateWriteMs = nowMs;
+        }
     }
 
     vTaskDelay(pdMS_TO_TICKS(50));
