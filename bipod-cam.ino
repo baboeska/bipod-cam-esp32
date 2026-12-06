@@ -67,6 +67,79 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 #define CAM_JPEG_QUALITY        12               // 0-63, lower = better
 #endif
 
+
+// ---- Timelapse ----
+// ============================================================
+// TIMELAPSE INTERVAL — REFERENCE GUIDE
+// ============================================================
+// Assumptions: FRAMESIZE_UXGA, JPEG_QUALITY 12, ~180 KB/frame
+// average (day/night mix). Usable capacity ≈ nominal × 0.92
+// (FAT32 slack + MIN_FREE_SPACE_MB reserve).
+//
+// Read this table as: "if I run for THIS LONG on THIS CARD,
+// what interval fills it?"  Longer run → longer interval.
+// Bigger card → shorter interval.
+//
+// All values in SECONDS.
+//
+//                | 2 weeks | 1 month | 3 months | 6 months | 1 year
+//   -------------+---------+---------+----------+----------+---------
+//    8 GB (7.4)  |   30    |   60    |   180    |   360    |   720
+//   16 GB (14.8) |   15    |   30    |    90    |   180    |   360
+//   32 GB (29.8) |   10*   |   15    |    45    |    90    |   180
+//   64 GB (59.6) |   10*   |   10*   |    22    |    45    |    90
+//  128 GB (119)  |   10*   |   10*   |    11    |    22    |    45
+//
+//   * = capacity allows a shorter interval, but the AI-Thinker
+//       can't sustain it (35 ms capture loop + 200 ms SD writer
+//       loop), and FAT32 file-count limits bite. ~10 s is the
+//       practical floor for this hardware.
+//
+// Sanity checks:
+//   30 s on 128 GB over 1 month  → ~15 GB used (~12%) — lots of headroom
+//   30 s on 128 GB over 3 months → ~45 GB used (~38%) — comfortable
+//   30 s on  32 GB over 1 month  → ~15 GB used (~50%) — fine
+//   30 s on   8 GB over 1 month  → ~15 GB needed, card is ~7 GB → ring buffer purges
+//
+// Current setting: 30 s — suits 128 GB over ~3 months, or
+// 32 GB over ~1 month. Conservative for 128 GB/1 month (uses
+// only ~12%), which is fine if you value headroom over density.
+// ============================================================
+
+// ============================================================
+// SD CARD TESTING & FORMATTING — REFERENCE (Linux)
+// ============================================================
+// TESTING (do this BEFORE trusting a card):
+//   Install F3:    sudo apt install f3        (or dnf/pacman)
+//   Identify card: lsblk                      (find e.g. /dev/sdb)
+//   WARNING: the following DESTROYS all data on the card.
+//   Write test:    sudo f3write /media/$USER/CARD
+//   Verify test:   sudo f3read  /media/$USER/CARD
+//   If f3read reports any corrupted sectors, the card is bad —
+//   do not use it for timelapse. A "dodgy" card that passes F3
+//   is probably fine; one that fails will silently corrupt images.
+//
+// FORMATTING (FAT32, 64 KB clusters — required for >32 GB cards):
+//   Unmount first: sudo umount /dev/sdb1
+//   Format:        sudo mkfs.fat -F 32 -s 128 -n TIMELAPSE /dev/sdb1
+//                  (-F 32 = FAT32, -s 128 = 128 sectors × 512 B = 64 KB
+//                   clusters, -n = volume label)
+//   Note: cards ≤32 GB can use default cluster size (-s omitted), but
+//   64 KB clusters are still recommended for many small JPEGs — they
+//   reduce FAT table churn at the cost of ~32 KB slack per file.
+//   For 128 GB cards, 64 KB clusters are mandatory: FAT32 with smaller
+//   clusters cannot address the full capacity.
+//
+// WINDOWS: H2testw (test) + guiformat/FAT32 Format (format, 64 KB).
+// ============================================================
+
+
+#ifndef FALLBACK_INTERVAL_S
+#define FALLBACK_INTERVAL_S     30
+#endif
+#define FALLBACK_INTERVAL_MS    (FALLBACK_INTERVAL_S * 1000UL)
+
+
 // ==========================================
 // 4. BOARD PINOUTS
 // ==========================================
@@ -127,7 +200,7 @@ const char* TZ_INFO         = "NZST-12NZDT,M9.5.0,M4.1.0/3";
 // ==========================================
 #define STATE_FILE              "/bipod-state.txt"
 #define REBOOT_OVERHEAD_S       3       // tune after testing: 2-5 s typical
-#define STATE_MIN_INTERVAL_S    300     // write state file at most once per 5 min
+#define STATE_MIN_INTERVAL_S    60     // write state file at most once per 5 min
 
 struct TimeState {
     time_t   last_epoch         = 0;
@@ -1278,8 +1351,10 @@ void loop() {
     }
 
     // Periodic time-state checkpoint (every 5 min)
+        // Periodic time-state checkpoint, deferred if a JPEG is queued
     unsigned long nowMs = millis();
-    if (sdReady && (nowMs - lastStateWriteMs > STATE_MIN_INTERVAL_S * 1000UL)) {
+    if (sdReady && !sdSnapPending &&
+        (nowMs - lastStateWriteMs > STATE_MIN_INTERVAL_MS)) {
         lastStateWriteMs = nowMs;
         writeTimeState(ntpSynced ? "ntp_active" : "ntp_unavailable");
     }
