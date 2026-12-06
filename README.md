@@ -528,6 +528,27 @@ Additional thanks to the AI assistants that helped accelerate development, exper
 
 These tools were invaluable for brainstorming, researching edge cases, reviewing firmware behaviour, improving documentation, and helping turn ideas into working prototypes.
 
+
+Future Reliability Improvements
+Memory & PSRAM
+Log largest available PSRAM block hourly.
+Compare largest-block size against total free PSRAM.
+Investigate fixed-size JPEG buffers.
+Verify no long-term PSRAM fragmentation occurs.
+Diagnostics
+Log reset reason on boot.
+Expose reset reason in /status.
+Track camera capture failures.
+Track SD remount count.
+Track WiFi reconnect count.
+Long-Term Testing
+Verify 30+ day uptime.
+Verify SD hot-removal recovery.
+Verify power outage recovery.
+Verify NTP recovery after extended network outage.
+
+
+
 ---
 
 # Disclaimer
