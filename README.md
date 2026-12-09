@@ -45,7 +45,7 @@ BIPOD-CAM forms part of the wider **AI BIPOD** ecosystem, providing live streams
 
 ### Upstream project
 
-Built upon Anatoli Arkhipenko's FreeRTOS-based multi-client MJPEG server:
+Derived from and substantially extended from upon Anatoli Arkhipenko's FreeRTOS-based multi-client MJPEG server:
 
 https://github.com/Arkhipenko/esp32-cam-mjpeg-multiclient
 
