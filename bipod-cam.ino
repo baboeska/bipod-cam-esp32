@@ -16,7 +16,7 @@
     * Dead man's switch: after 3 days offline + clean power cycle,
       credentials are wiped and the device enters silent
       evidence-recording mode.
-    * Persistent time state (survives reboot via SD)
+    * Persistent time state + reboot history log (survives reboot via SD)
     * Watchdog supervision on all critical tasks
     * Systemd notify support (Linux deployments)
 
@@ -46,14 +46,14 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-#define BOARD_AI_THINKER
-// #define BOARD_XIAO_ESP32S3_SENSE
+//#define BOARD_AI_THINKER
+#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* WIFI_SSID       = "Yours";
-const char* WIFI_PASSWORD   = "Yours";
+const char* WIFI_SSID       = "Fraggles";
+const char* WIFI_PASSWORD   = "Jebus Jebus Jebus Jebus Jebus 12345!@#$%";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
@@ -139,27 +139,6 @@ static const char* STOLEN_DEVICE_WARNING =
     "  The device is recording to SD. Please report to Police.\n"
     "================================================================\n";
 
-// Known limitations (documented, not fixed):
-//
-// * Wi-Fi password stored plaintext in NVS. A determined attacker
-//   with physical flash access can extract it before tamper fires.
-//   This is a deliberate cost/threat decision: a $1.50 secure
-//   element (ATECC608) would prevent this, but is not warranted
-//   for a home deployment.
-//
-// * Tamper wipe only fires on clean power cycles. A thief who
-//   deliberately browns out the device can delay the wipe. But
-//   brownouts are hard to induce deliberately, and each one
-//   grants 3 more days of online time.
-//
-// * Device cannot exit stolen mode without reflash. Intentional.
-//
-// * DEV_MODE (reserved, not implemented): would allow QR/biometric
-//   provisioning to reset tamper flag without reflash.
-//
-// * HARD_WIPE (reserved, not implemented): would erase NVS + SD
-//   entirely on tamper. For high-security deployments only.
-
 // ==========================================
 // 6. BOARD HARDWARE DEFINITIONS
 // ==========================================
@@ -213,22 +192,39 @@ static const char* STOLEN_DEVICE_WARNING =
   #define VSYNC_GPIO_NUM    38
   #define HREF_GPIO_NUM     47
   #define PCLK_GPIO_NUM     13
+  #define HAS_ONBOARD_MIC    1
+  #define AUDIO_PORT         82
+  #define AUDIO_MAX_CLIENTS  MAX_CLIENTS  // 6 clients, matching MJPEG
+  #define MIC_CLK_PIN        42
+  #define MIC_DATA_PIN       41
+  #define AUDIO_SAMPLE_RATE  16000        // 16 kHz, 16-bit mono = 32 KB/s per client
+  #define AUDIO_CHUNK_BYTES  1024         // ~32 ms per chunk
+  #define AUDIO_GAIN         3            // Software gain multiplier (1 to 4)
 #endif
 
 // ==========================================
-// 7. PERSISTENT TIME STATE
+// 7. PERSISTENT TIME STATE & REBOOT LOG
 // ==========================================
-#define STATE_FILE              "/bipod-state.txt"
-#define REBOOT_OVERHEAD_S       3
-#define STATE_MIN_INTERVAL_S    60
-#define STATE_MIN_INTERVAL_MS   (STATE_MIN_INTERVAL_S * 1000UL)
+#define STATE_FILE                 "/bipod-state.txt"
+#define REBOOT_LOG_FILE            "/reboot-history.log"
+#define REBOOT_LOG_ARCHIVE_FILE    "/reboot-history.1.log"
+#define REBOOT_LOG_MAX_BYTES       (256UL * 1024UL)
+#define REBOOT_LOG_TAIL_LINES      50
+#define REBOOT_LOG_TAIL_WINDOW_B   12288UL
+#define REBOOT_OVERHEAD_S          3
+#define STATE_MIN_INTERVAL_S       60
+#define STATE_MIN_INTERVAL_MS      (STATE_MIN_INTERVAL_S * 1000UL)
+
+#if defined(HAS_ONBOARD_MIC)
+  #include "ESP_I2S.h"
+#endif
 
 struct TimeState {
-    time_t   last_epoch         = 0;
-    time_t   sync_epoch         = 0;
-    uint32_t reboots_since_sync = 0;
-    uint32_t total_boots        = 0;
-    char     last_boot_reason[24] = "unknown";
+    time_t   last_epoch            = 0;
+    time_t   sync_epoch            = 0;
+    uint32_t reboots_since_sync    = 0;
+    uint32_t total_boots           = 0;
+    char     last_boot_reason[24]  = "unknown";
 };
 
 static TimeState         g_state;
@@ -287,6 +283,32 @@ static const char* FRAME_HEADER =
   "Content-Type: image/jpeg\r\n"
   "Content-Length: %u\r\n\r\n";
 
+  #if defined(HAS_ONBOARD_MIC)
+I2SClass I2S;
+WiFiServer audioServer(AUDIO_PORT);
+WiFiClient audioClients[AUDIO_MAX_CLIENTS];
+
+static const uint8_t WAV_HEADER[44] = {
+    'R','I','F','F',  0xFF,0xFF,0xFF,0x7F,
+    'W','A','V','E',
+    'f','m','t',' ',  16,0,0,0,
+    1,0,                                   // PCM
+    1,0,                                   // Mono
+    0x80,0x3E,0,0,                         // 16000 Hz
+    0x00,0x7D,0,0,                         // 32000 bytes/sec
+    2,0,                                   // Block align
+    16,0,                                  // 16-bit
+    'd','a','t','a',  0xFF,0xFF,0xFF,0x7F
+};
+
+static const char* AUDIO_HTTP_HEADER =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: audio/wav\r\n"
+    "Cache-Control: no-store, no-cache\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
+    "Connection: close\r\n\r\n";
+#endif
+
 // ==========================================
 // 9. FORWARD DECLARATIONS
 // ==========================================
@@ -294,6 +316,8 @@ bool tryRemountSD();
 bool readTimeState();
 bool writeTimeState(const char* boot_reason);
 void persistBeforeReboot(const char* reason);
+static void appendRebootLog(const char* hw_reason, const char* prev_self_reason);
+static String readRebootLogTail(size_t maxLines);
 bool initNVS();
 void recordWiFiSuccess();
 bool checkTamperWipe();
@@ -301,20 +325,29 @@ void enterStolenMode();
 void refreshSdSpaceCache();
 uint64_t getCachedFreeMB();
 void enforceRingBuffer();
+void writeSnapshotToSD(const uint8_t* buf, size_t len);
+bool initSD();
+bool initCamera();
+bool isValidJpeg(const uint8_t* buf, size_t len);
+void triggerNtpSync(bool waitBriefly);
+void markNtpSuccessFromBackground();
+void cameraCaptureTask(void* pvParameters);
+void streamPushTask(void* pvParameters);
+void sdWriterTask(void* pvParameters);
+void sdMonitorTask(void* pvParameters);
+static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
+                                   char* pass1, size_t pass1_len,
+                                   char* ssid2, size_t ssid2_len,
+                                   char* pass2, size_t pass2_len);
+static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
+                                   const char* ssid2, const char* pass2);
 
+// ==========================================
+// 10. SD SPACE CACHE
+// ==========================================
 void refreshSdSpaceCache() {
-    if (sdEjected) return;
-
-    uint64_t total = (uint64_t)SD_FS.totalBytes();
-    uint64_t used  = (uint64_t)SD_FS.usedBytes();
-
-    if (total == 0) {
-        Serial.println("[SD] Warning: unable to read card capacity");
-        return;
-    }
-
-    g_sdTotalBytes = total;
-    g_sdUsedBytes  = (used <= total) ? used : total;
+    g_sdTotalBytes = SD_FS.totalBytes();
+    g_sdUsedBytes  = SD_FS.usedBytes();
 }
 
 uint64_t getCachedFreeMB() {
@@ -323,8 +356,9 @@ uint64_t getCachedFreeMB() {
     return (tot > usd) ? ((tot - usd) / (1024ULL * 1024ULL)) : 0;
 }
 
+
 // ==========================================
-// 11. TIME STATE PERSISTENCE
+// 11. TIME STATE PERSISTENCE & REBOOT LOG
 // ==========================================
 bool readTimeState() {
     if (!sdReady) return false;
@@ -426,6 +460,114 @@ void persistBeforeReboot(const char* reason) {
     if (sdReady) writeTimeState(reason);
 }
 
+static void appendRebootLog(const char* hw_reason, const char* prev_self_reason) {
+    if (!sdReady || sdEjected || !sdMutex) return;
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(1000)) != pdTRUE) return;
+    if (!sdReady || sdEjected) {
+        xSemaphoreGive(sdMutex);
+        return;
+    }
+
+    if (SD_FS.exists(REBOOT_LOG_FILE)) {
+        File chk = SD_FS.open(REBOOT_LOG_FILE, FILE_READ);
+        if (chk) {
+            size_t sz = chk.size();
+            chk.close();
+            if (sz >= REBOOT_LOG_MAX_BYTES) {
+                SD_FS.remove(REBOOT_LOG_ARCHIVE_FILE);
+                SD_FS.rename(REBOOT_LOG_FILE, REBOOT_LOG_ARCHIVE_FILE);
+            }
+        }
+    }
+
+    char ts[24] = "unsynced";
+    struct tm tmv;
+    if (getLocalTime(&tmv, 5) && tmv.tm_year > (2024 - 1900)) {
+        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tmv);
+    }
+
+    char line[220];
+    int n = snprintf(
+        line, sizeof(line),
+        "ts=%s boot=%lu hw_reset=%s prev_reason=%s last_epoch=%lld stolen=%d\n",
+        ts,
+        (unsigned long)g_state.total_boots,
+        hw_reason ? hw_reason : "unknown",
+        (prev_self_reason && prev_self_reason[0]) ? prev_self_reason : "none",
+        (long long)g_state.last_epoch,
+        g_stolenMode ? 1 : 0
+    );
+
+    File f = SD_FS.open(REBOOT_LOG_FILE, FILE_APPEND);
+    if (f && n > 0) {
+        f.write((const uint8_t*)line, (size_t)n);
+        f.close();
+    }
+
+    xSemaphoreGive(sdMutex);
+}
+
+static String readRebootLogTail(size_t maxLines) {
+    if (!sdReady || sdEjected || !sdMutex) {
+        return "SD card not ready or ejected.\n";
+    }
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return "SD busy, try again.\n";
+    }
+    if (!sdReady || sdEjected || !SD_FS.exists(REBOOT_LOG_FILE)) {
+        xSemaphoreGive(sdMutex);
+        return "No reboot log found yet.\n";
+    }
+
+    File f = SD_FS.open(REBOOT_LOG_FILE, FILE_READ);
+    if (!f) {
+        xSemaphoreGive(sdMutex);
+        return "Failed to open reboot log.\n";
+    }
+
+    size_t fileSize = f.size();
+    if (fileSize > REBOOT_LOG_TAIL_WINDOW_B) {
+        f.seek(fileSize - REBOOT_LOG_TAIL_WINDOW_B);
+        while (f.available()) {
+            if (f.read() == '\n') break;
+        }
+    }
+
+    std::vector<String> lines;
+    lines.reserve(maxLines + 4);
+    String cur;
+    while (f.available()) {
+        char c = (char)f.read();
+        if (c == '\n') {
+            if (cur.length() > 0) {
+                lines.push_back(cur);
+                if (lines.size() > maxLines) {
+                    lines.erase(lines.begin());
+                }
+                cur = "";
+            }
+        } else if (c != '\r' && cur.length() < 300) {
+            cur += c;
+        }
+    }
+    if (cur.length() > 0) {
+        lines.push_back(cur);
+        if (lines.size() > maxLines) {
+            lines.erase(lines.begin());
+        }
+    }
+    f.close();
+    xSemaphoreGive(sdMutex);
+
+    String out;
+    out.reserve(lines.size() * 110);
+    for (const auto& l : lines) {
+        out += l;
+        out += '\n';
+    }
+    return (out.length() > 0) ? out : "(empty log)\n";
+}
+
 // ==========================================
 // 12. NVS CREDENTIAL MANAGEMENT
 // ==========================================
@@ -442,16 +584,6 @@ bool initNVS() {
 // ==========================================
 // 12a. REBOOT REASON DIAGNOSTICS
 // ==========================================
-//
-// ESP-IDF gives us esp_reset_reason() which tells us WHY
-// the chip booted. Our own code sets "last_boot_reason" in
-// the SD state file before calling ESP.restart(), so we can
-// also log self-initiated reboots with their specific cause.
-//
-// Both are shown in /status and in the boot banner so a
-// field technician can immediately see "this device rebooted
-// because of a brownout at 3am" without needing to dig.
-
 static const char* resetReasonString(esp_reset_reason_t r) {
     switch (r) {
         case ESP_RST_UNKNOWN:   return "unknown";
@@ -469,14 +601,10 @@ static const char* resetReasonString(esp_reset_reason_t r) {
     }
 }
 
-// Called once at boot. Logs the reason in a prominent banner
-// and prints whether it looks like an expected or unexpected
-// restart.
 static void logBootReason() {
     esp_reset_reason_t r = esp_reset_reason();
     const char* reason = resetReasonString(r);
 
-    // Categorise for quick scanning
     const char* category;
     switch (r) {
         case ESP_RST_POWERON:
@@ -504,8 +632,7 @@ static void logBootReason() {
 
     Serial.println("----------------------------------------");
     Serial.printf("[BOOT] Reset reason: %s (%s)\n", reason, category);
-    Serial.printf("[BOOT] Boot #%lu\n",
-                  (unsigned long)g_state.total_boots);
+    Serial.printf("[BOOT] Boot #%lu\n", (unsigned long)g_state.total_boots);
     if (g_state.last_boot_reason[0] != '\0') {
         Serial.printf("[BOOT] Previous boot reason (self-recorded): %s\n",
                       g_state.last_boot_reason);
@@ -513,9 +640,6 @@ static void logBootReason() {
     Serial.println("----------------------------------------");
 }
 
-// Load the primary and secondary Wi-Fi profiles. Both SSID and
-// password are returned in the caller-provided buffers.
-// Returns true if AT LEAST ONE profile had a non-empty SSID.
 static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
                                    char* pass1, size_t pass1_len,
                                    char* ssid2, size_t ssid2_len,
@@ -555,9 +679,6 @@ static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
     return (ssid1[0] != '\0' || ssid2[0] != '\0');
 }
 
-// Save both profiles to NVS. Either can be empty (empty SSID
-// means "not configured"). Returns true if at least one was
-// written.
 static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
                                    const char* ssid2, const char* pass2) {
     if (!initNVS()) return false;
@@ -579,14 +700,6 @@ static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
         }
     }
     return wroteAny;
-}
-
-// Utility: does a stored password exist for a given profile?
-static bool storedPasswordExists(bool primary) {
-    if (!initNVS()) return false;
-    String p = g_nvs.getString(primary ? TAMPER_NVS_KEY_PASS1
-                                       : TAMPER_NVS_KEY_PASS2, "");
-    return p.length() > 0;
 }
 
 void recordWiFiSuccess() {
@@ -700,6 +813,7 @@ void triggerNtpSync(bool waitBriefly) {
                 g_state.sync_epoch = time(nullptr);
                 g_state.reboots_since_sync = 0;
                 lastNtpRefreshMs = millis();
+                recordWiFiSuccess();
                 writeTimeState("ntp_synced");
                 char timeStr[32];
                 strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S %Z", &timeinfo);
@@ -720,6 +834,7 @@ void markNtpSuccessFromBackground() {
             g_state.sync_epoch = time(nullptr);
             g_state.reboots_since_sync = 0;
             lastNtpRefreshMs = millis();
+            recordWiFiSuccess();
             writeTimeState("ntp_background_sync");
             Serial.printf("[NTP] Background sync detected, epoch=%lld\n",
                           (long long)g_state.sync_epoch);
@@ -756,6 +871,7 @@ void handleHttpRoot() {
         "<p><a href='/jpg'>/jpg</a> | "
         "<a href='/trigger'>/trigger</a> | "
         "<a href='/status'>/status</a> | "
+        "<a href='/reboots'>/reboots</a> | "
         "<a href='http://" + ip + ":" + String(STREAM_PORT) + "/'>:" + String(STREAM_PORT) + " (MJPEG)</a></p>"
 
         "<fieldset><legend>SD Card</legend>"
@@ -817,7 +933,7 @@ void handleHttpRoot() {
         "  setMsg('saving and rebooting...', true);"
         "  try{"
         "    const r = await fetch('/wifi', {method:'POST', body:fd});"
-        "    const j = await r.json();"
+        "    await r.json();"
         "    setMsg('Saved. Rebooting. Reconnect in ~10 seconds.', true);"
         "  }catch(e){"
         "    setMsg('rebooting (connection dropped as expected)', true);"
@@ -858,6 +974,14 @@ void handleHttpTrigger() {
     httpServer.send(200, "application/json",
                     "{\"queued\":true,\"note\":\"fires within ~35ms\"}");
 }
+
+void handleHttpReboots() {
+    httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+    httpServer.sendHeader("Cache-Control", "no-store");
+    String tail = readRebootLogTail(REBOOT_LOG_TAIL_LINES);
+    httpServer.send(200, "text/plain; charset=utf-8", tail);
+}
+
 void handleHttpStatus() {
     int connectedClients = 0;
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -885,7 +1009,6 @@ void handleHttpStatus() {
     uint64_t lastWifiOk = g_nvsReady
         ? g_nvs.getULong64(TAMPER_NVS_KEY_LAST_WIFI_OK, 0) : 0;
 
-    // Load Wi-Fi profile info (SSIDs only, never passwords)
     char _s1[64] = {0}, _p1[128] = {0};
     char _s2[64] = {0}, _p2[128] = {0};
     loadStoredWiFiProfiles(_s1, sizeof(_s1), _p1, sizeof(_p1),
@@ -979,23 +1102,15 @@ void handleHttpRemount() {
                             "{\"remounted\":false,\"note\":\"no card or mount failed\"}");
 }
 
-
 void handleHttpWifi() {
     httpServer.sendHeader("Access-Control-Allow-Origin", "*");
 
-    // ==========================================
-    // GET /wifi — return configuration status
-    // ==========================================
-    // Returns both SSIDs and password_set flags. NEVER returns
-    // passwords — a compromise of the web interface should not
-    // reveal the network credentials.
     if (httpServer.method() == HTTP_GET) {
         char ssid1[64] = {0}, pass1[128] = {0};
         char ssid2[64] = {0}, pass2[128] = {0};
         loadStoredWiFiProfiles(ssid1, sizeof(ssid1), pass1, sizeof(pass1),
                                ssid2, sizeof(ssid2), pass2, sizeof(pass2));
 
-        // Escape SSIDs for JSON safety (basic — no quotes or backslashes expected)
         char json[384];
         snprintf(json, sizeof(json),
             "{"
@@ -1008,20 +1123,10 @@ void handleHttpWifi() {
         return;
     }
 
-    // ==========================================
-    // POST /wifi — update both profiles, then reboot
-    // ==========================================
-    // Accepts form fields: ssid1, pass1, ssid2, pass2.
-    // Empty SSID = "not configured" (leaves NVS entry untouched
-    // for that profile, so a partial update is safe).
-    // Empty password on a profile with an existing password
-    // means "leave the password unchanged" — useful for
-    // changing the SSID without re-entering the password.
     if (httpServer.method() == HTTP_POST) {
         char newSsid1[64] = {0}, newPass1[128] = {0};
         char newSsid2[64] = {0}, newPass2[128] = {0};
 
-        // Load current values as baseline
         loadStoredWiFiProfiles(newSsid1, sizeof(newSsid1), newPass1, sizeof(newPass1),
                                newSsid2, sizeof(newSsid2), newPass2, sizeof(newPass2));
 
@@ -1042,7 +1147,6 @@ void handleHttpWifi() {
                 httpServer.send(400, "application/json", "{\"error\":\"pass1 too long\"}");
                 return;
             }
-            // Empty password = leave existing unchanged
             if (p.length() > 0) {
                 strncpy(newPass1, p.c_str(), sizeof(newPass1) - 1);
                 changed = true;
@@ -1084,7 +1188,6 @@ void handleHttpWifi() {
         httpServer.send(200, "application/json",
                         "{\"saved\":true,\"rebooting\":true}");
 
-        // Give the HTTP response time to flush to the client
         delay(500);
         persistBeforeReboot("wifi_config_changed");
         delay(500);
@@ -1210,26 +1313,17 @@ void enforceRingBuffer() {
     }
 }
 
-
-
 void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     if (!sdReady || !buf || len == 0) return;
-
     enforceRingBuffer();
 
     char folderPath[40];
     char filePath[96];
     struct tm timeinfo;
 
-    if (getLocalTime(&timeinfo, 5) &&
-        timeinfo.tm_year > (2024 - 1900)) {
-
-        snprintf(folderPath, sizeof(folderPath),
-                 "/%04d-%02d-%02d",
-                 timeinfo.tm_year + 1900,
-                 timeinfo.tm_mon + 1,
-                 timeinfo.tm_mday);
-
+    if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
+        snprintf(folderPath, sizeof(folderPath), "/%04d-%02d-%02d",
+                 timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
         if (!SD_FS.exists(folderPath)) {
             if (!SD_FS.mkdir(folderPath)) {
                 Serial.printf("[SD] mkdir failed: %s\n", folderPath);
@@ -1237,24 +1331,13 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
                 return;
             }
         }
-
-        snprintf(filePath, sizeof(filePath),
-                 "%s/%02d-%02d-%02d_%04lu.jpg",
-                 folderPath,
-                 timeinfo.tm_hour,
-                 timeinfo.tm_min,
-                 timeinfo.tm_sec,
+        snprintf(filePath, sizeof(filePath), "%s/%02d-%02d-%02d_%04lu.jpg",
+                 folderPath, timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
                  (unsigned long)(millis() % 10000));
-
     } else {
-
-        if (!SD_FS.exists("/unsynced"))
-            SD_FS.mkdir("/unsynced");
-
-        snprintf(folderPath, sizeof(folderPath),
-                 "/unsynced/boot_%05lu",
+        if (!SD_FS.exists("/unsynced")) SD_FS.mkdir("/unsynced");
+        snprintf(folderPath, sizeof(folderPath), "/unsynced/boot_%05lu",
                  (unsigned long)bootFolderId);
-
         if (!SD_FS.exists(folderPath)) {
             if (!SD_FS.mkdir(folderPath)) {
                 Serial.printf("[SD] mkdir failed: %s\n", folderPath);
@@ -1262,55 +1345,33 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
                 return;
             }
         }
-
-        snprintf(filePath, sizeof(filePath),
-                 "%s/img_%06lu.jpg",
-                 folderPath,
-                 (unsigned long)snapCount++);
+        snprintf(filePath, sizeof(filePath), "%s/img_%06lu.jpg",
+                 folderPath, (unsigned long)snapCount++);
     }
-
-    strncpy(lastUsedFolder, folderPath,
-            sizeof(lastUsedFolder) - 1);
+    strncpy(lastUsedFolder, folderPath, sizeof(lastUsedFolder) - 1);
     lastUsedFolder[sizeof(lastUsedFolder) - 1] = '\0';
 
     char tmpPath[104];
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", filePath);
 
     File file = SD_FS.open(tmpPath, FILE_WRITE);
-
-    if (!file) {
-        Serial.printf("[SD] open failed: %s\n", tmpPath);
-        sdReady = false;
-        return;
-    }
-
+    if (!file) { Serial.printf("[SD] open failed: %s\n", tmpPath); sdReady = false; return; }
     size_t written = file.write(buf, len);
     file.close();
-
     if (written != len) {
-        Serial.println("[SD] Short write");
-        SD_FS.remove(tmpPath);
-        sdReady = false;
-        return;
+        Serial.printf("[SD] Short write\n");
+        SD_FS.remove(tmpPath); sdReady = false; return;
     }
-
     if (!SD_FS.rename(tmpPath, filePath)) {
-        Serial.println("[SD] Rename failed");
-        SD_FS.remove(tmpPath);
-        sdReady = false;
-        return;
+        Serial.printf("[SD] Rename failed\n");
+        SD_FS.remove(tmpPath); sdReady = false; return;
     }
-
-    g_sdUsedBytes +=
-        ((uint64_t)len + 65535ULL) & ~65535ULL;
-
+    g_sdUsedBytes += ((uint64_t)len + 65535ULL) & ~65535ULL;
     totalSavedSnaps++;
-
     if (!g_stolenMode) {
         Serial.printf("[SD] Saved: %s\n", filePath);
     }
 }
-
 
 bool tryRemountSD() {
     if (sdEjected) return false;
@@ -1405,6 +1466,8 @@ bool isValidJpeg(const uint8_t* buf, size_t len) {
     if (buf[len - 2] != 0xFF || buf[len - 1] != 0xD9) return false;
     return true;
 }
+
+
 
 
 // ==========================================
@@ -1684,6 +1747,124 @@ void sdMonitorTask(void* pvParameters) {
     }
 }
 
+#if defined(HAS_ONBOARD_MIC)
+bool initMic() {
+    I2S.setPinsPdmRx(MIC_CLK_PIN, MIC_DATA_PIN);
+    if (!I2S.begin(I2S_MODE_PDM_RX, AUDIO_SAMPLE_RATE,
+                   I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+        Serial.println("[AUDIO] PDM I2S init failed");
+        return false;
+    }
+    Serial.printf("[AUDIO] PDM mic ready (port %d, up to %d clients)\n",
+                  AUDIO_PORT, AUDIO_MAX_CLIENTS);
+    return true;
+}
+
+static int countAudioClients() {
+    int count = 0;
+    for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
+        if (audioClients[i] && audioClients[i].connected()) {
+            count++;
+        }
+    }
+    return count;
+}
+
+void audioStreamTask(void* pvParameters) {
+    esp_task_wdt_add(NULL);
+
+    uint8_t* pcmBuf = (uint8_t*)heap_caps_malloc(
+        AUDIO_CHUNK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!pcmBuf) {
+        Serial.println("[AUDIO] PCM buffer alloc failed");
+        esp_task_wdt_delete(NULL);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    while (true) {
+        esp_task_wdt_reset();
+
+        // 1. Accept new clients up to AUDIO_MAX_CLIENTS (6)
+        if (audioServer.hasClient()) {
+            WiFiClient newClient = audioServer.available();
+            bool placed = false;
+            for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
+                if (!audioClients[i] || !audioClients[i].connected()) {
+                    if (audioClients[i]) audioClients[i].stop();
+                    audioClients[i] = newClient;
+                    audioClients[i].setNoDelay(true);
+                    audioClients[i].setTimeout(2);
+
+                    size_t hSent = audioClients[i].write(
+                        (const uint8_t*)AUDIO_HTTP_HEADER, strlen(AUDIO_HTTP_HEADER));
+                    size_t wSent = audioClients[i].write(
+                        WAV_HEADER, sizeof(WAV_HEADER));
+
+                    if (hSent == strlen(AUDIO_HTTP_HEADER) && wSent == sizeof(WAV_HEADER)) {
+                        Serial.printf("[AUDIO] Client %d connected (%d/%d active)\n",
+                                      i, countAudioClients(), AUDIO_MAX_CLIENTS);
+                        placed = true;
+                    } else {
+                        audioClients[i].stop();
+                    }
+                    break;
+                }
+            }
+            if (!placed) {
+                Serial.println("[AUDIO] Max audio clients reached; rejecting");
+                newClient.stop();
+            }
+        }
+
+        // 2. Prune disconnected clients
+        int activeCount = 0;
+        for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
+            if (audioClients[i]) {
+                if (!audioClients[i].connected()) {
+                    audioClients[i].stop();
+                } else {
+                    activeCount++;
+                }
+            }
+        }
+
+        // 3. Read audio chunk from I2S
+        size_t bytesRead = I2S.readBytes((char*)pcmBuf, AUDIO_CHUNK_BYTES);
+
+        if (activeCount == 0 || WiFi.status() != WL_CONNECTED) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        // 4. Apply gain and fan out to all connected clients
+        if (bytesRead > 0) {
+#if AUDIO_GAIN > 1
+            int16_t* samples = (int16_t*)pcmBuf;
+            size_t count = bytesRead / sizeof(int16_t);
+            for (size_t s = 0; s < count; s++) {
+                int32_t v = (int32_t)samples[s] * AUDIO_GAIN;
+                if (v > 32767) v = 32767;
+                else if (v < -32768) v = -32768;
+                samples[s] = (int16_t)v;
+            }
+#endif
+            for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
+                if (audioClients[i] && audioClients[i].connected()) {
+                    size_t written = audioClients[i].write(pcmBuf, bytesRead);
+                    if (written == 0) {
+                        Serial.printf("[AUDIO] Client %d write stalled, closing\n", i);
+                        audioClients[i].stop();
+                    }
+                }
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+#endif
+
 // ==========================================
 // 19. SETUP
 // ==========================================
@@ -1725,8 +1906,12 @@ void setup() {
     sdReady = initSD();
 
     // --- Time state from SD ---
+    char prevSelfReason[24] = "";
     if (sdReady) {
         bool had_state = readTimeState();
+        strncpy(prevSelfReason, g_state.last_boot_reason, sizeof(prevSelfReason) - 1);
+        prevSelfReason[sizeof(prevSelfReason) - 1] = '\0';
+
         Serial.printf("[STATE] prev: last_epoch=%lld sync_epoch=%lld "
                       "total_boots=%lu prev_boot=%s\n",
                       (long long)g_state.last_epoch,
@@ -1752,8 +1937,7 @@ void setup() {
     scheduledRebootMs = (uint64_t)millis() + REBOOT_INTERVAL_MS + jitterMs;
 
     // --- Camera init (always, even in stolen mode) ---
- Serial.printf("\n[MEM] PSRAM detected: %s\n",
-              psramFound() ? "YES" : "NO");
+    Serial.printf("\n[MEM] PSRAM detected: %s\n", psramFound() ? "YES" : "NO");
     Serial.printf("[MEM] PSRAM free: %u KB\n", (unsigned)(ESP.getFreePsram() / 1024));
 
     if (!initCamera()) {
@@ -1770,16 +1954,17 @@ void setup() {
     if (tampered) {
         enterStolenMode();
         Serial.println("[STOLEN] Camera + SD timelapse will continue");
-        if (sdReady) writeTimeState("stolen_mode_power_on");
-        // Fall through — camera and SD tasks start normally below
     }
 
     logBootReason();
+    if (sdReady) {
+        appendRebootLog(resetReasonString(esp_reset_reason()), prevSelfReason);
+    }
 
     // ==========================================
     // WI-FI + WEB SERVERS (skipped if tampered)
     // ==========================================
-        if (!g_stolenMode) {
+    if (!g_stolenMode) {
         WiFi.mode(WIFI_STA);
         WiFi.setSleep(false);
 
@@ -1798,7 +1983,6 @@ void setup() {
             Serial.println("[WIFI] Static IP config failed");
 #endif
 
-        // Load both profiles from NVS, fall back to compile-time if none
         char ssid1[64] = {0}, pass1[128] = {0};
         char ssid2[64] = {0}, pass2[128] = {0};
         bool haveProfiles = loadStoredWiFiProfiles(
@@ -1825,7 +2009,6 @@ void setup() {
         }
 #endif
 
-        // Try primary first, then secondary
         bool connected = false;
         if (ssid1[0]) {
             Serial.printf("[WIFI] Trying primary \"%s\"...\n", ssid1);
@@ -1871,17 +2054,25 @@ void setup() {
         httpServer.on("/jpg",     HTTP_GET,  handleHttpJpg);
         httpServer.on("/trigger", HTTP_GET,  handleHttpTrigger);
         httpServer.on("/status",  HTTP_GET,  handleHttpStatus);
+        httpServer.on("/reboots", HTTP_GET,  handleHttpReboots);
         httpServer.on("/eject",   HTTP_GET,  handleHttpEject);
         httpServer.on("/remount", HTTP_GET,  handleHttpRemount);
         httpServer.on("/wifi",    HTTP_GET,  handleHttpWifi);
         httpServer.on("/wifi",    HTTP_POST, handleHttpWifi);
         httpServer.begin();
         streamServer.begin();
-    } else {
-        Serial.println("[STOLEN] Wi-Fi and web server disabled");
-    }
+        #if defined(HAS_ONBOARD_MIC)
+          if (initMic()) {
+            audioServer.begin();
+            xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0);
+          }
+        #endif
+          } else {
+            if (sdReady) writeTimeState("stolen_mode_power_on");
+            Serial.println("[STOLEN] Wi-Fi and web server disabled");
+          }
 
-// ==========================================
+    // ==========================================
     // TASKS (always start — even in stolen mode)
     // ==========================================
     xTaskCreatePinnedToCore(cameraCaptureTask, "CamCapture", 8192,  NULL, 2, NULL, 1);
@@ -1896,9 +2087,9 @@ void setup() {
 void loop() {
     esp_task_wdt_reset();
 
-    // HTTP server only if not in stolen mode
     if (!g_stolenMode) {
         httpServer.handleClient();
+        markNtpSuccessFromBackground();
     }
 
     uint64_t uptimeMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
@@ -1911,7 +2102,6 @@ void loop() {
         ESP.restart();
     }
 
-    // NTP retry + refresh (only if not stolen)
     // Wi-Fi reconnect (only if not stolen) — alternates profiles
     static bool lastTrySecondary = false;
     if (!g_stolenMode && millis() - lastWifiCheckMs > 15000) {
@@ -1921,7 +2111,6 @@ void loop() {
             loadStoredWiFiProfiles(s1, sizeof(s1), p1, sizeof(p1),
                                    s2, sizeof(s2), p2, sizeof(p2));
 
-            // Alternate profiles on each retry so neither is starved
             const char* useSsid = nullptr;
             const char* usePass = nullptr;
             if (!lastTrySecondary && s1[0]) {
