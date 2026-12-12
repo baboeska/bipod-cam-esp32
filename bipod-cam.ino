@@ -49,14 +49,14 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-//#define BOARD_AI_THINKER
-#define BOARD_XIAO_ESP32S3_SENSE
+#define BOARD_AI_THINKER
+//#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* WIFI_SSID       = "yours";
-const char* WIFI_PASSWORD   = "yours";
+const char* WIFI_SSID       = "Fraggles";
+const char* WIFI_PASSWORD   = "Jebus Jebus Jebus Jebus Jebus 12345!@#$%";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
@@ -134,6 +134,8 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define TAMPER_NVS_KEY_TAMPERED      "tampered"
 // FIX 4: monotonic boot counter persisted in NVS.
 #define TAMPER_NVS_KEY_BOOT_CTR      "boot_ctr"
+#define TAMPER_NVS_KEY_HMIRROR      "hmirror"
+#define TAMPER_NVS_KEY_VFLIP        "vflip"
 
 // Serial warning shown when entering stolen mode
 static const char* STOLEN_DEVICE_WARNING =
@@ -362,6 +364,9 @@ static const char* AUDIO_HTTP_HEADER =
 // ==========================================
 // 9. FORWARD DECLARATIONS
 // ==========================================
+
+void handleHttpOrientation();
+
 bool tryRemountSD();
 bool readTimeState();
 bool writeTimeState(const char* boot_reason);
@@ -957,6 +962,19 @@ void handleHttpRoot() {
         "<button onclick=\"act('/remount')\">Remount</button>"
         "</fieldset>"
 
+        "<fieldset><legend>Camera Orientation</legend>"
+        "<label style='display:inline-block;margin-right:16px'>"
+        "<input id='hmirror' type='checkbox' style='width:auto;margin-right:6px'>"
+        "Mirror horizontally</label>"
+        "<label style='display:inline-block'>"
+        "<input id='vflip' type='checkbox' style='width:auto;margin-right:6px'>"
+        "Flip vertically</label>"
+        "<p style='color:#aaa;font-size:12px;margin-top:12px'>"
+        "Changes apply immediately, no reboot. Persisted to NVS."
+        "</p>"
+        "<button onclick=\"saveOrientation()\">Apply</button>"
+        "</fieldset>"
+
         "<fieldset><legend>Wi-Fi Configuration</legend>"
         "<label>Primary SSID</label>"
         "<input id='ssid1' type='text' placeholder='(not configured)'>"
@@ -1018,6 +1036,26 @@ void handleHttpRoot() {
         "  }"
         "}"
         "loadCurrentWifi();"
+                "async function loadOrientation(){"
+        "  try{"
+        "    const r = await fetch('/orientation');"
+        "    const j = await r.json();"
+        "    document.getElementById('hmirror').checked = !!j.hmirror;"
+        "    document.getElementById('vflip').checked = !!j.vflip;"
+        "  }catch(e){ console.log(e); }"
+        "}"
+        "async function saveOrientation(){"
+        "  const fd = new FormData();"
+        "  fd.append('hmirror', document.getElementById('hmirror').checked ? '1' : '0');"
+        "  fd.append('vflip', document.getElementById('vflip').checked ? '1' : '0');"
+        "  setMsg('applying...', true);"
+        "  try{"
+        "    const r = await fetch('/orientation', {method:'POST', body:fd});"
+        "    const j = await r.json();"
+        "    setMsg('Orientation saved: ' + JSON.stringify(j), r.ok);"
+        "  }catch(e){ setMsg('error: ' + e, false); }"
+        "}"
+        "loadOrientation();"
         "</script>"
         "</body></html>";
     httpServer.send(200, "text/html", html);
@@ -1272,6 +1310,45 @@ void handleHttpWifi() {
         ESP.restart();
         return;
     }
+    httpServer.send(405, "text/plain", "Method not allowed");
+}
+
+void handleHttpOrientation() {
+    httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
+    if (httpServer.method() == HTTP_GET) {
+        bool hm = g_nvsReady && g_nvs.getBool(TAMPER_NVS_KEY_HMIRROR, false);
+        bool vf = g_nvsReady && g_nvs.getBool(TAMPER_NVS_KEY_VFLIP, false);
+        char json[96];
+        snprintf(json, sizeof(json),
+                 "{\"hmirror\":%s,\"vflip\":%s}",
+                 hm ? "true" : "false", vf ? "true" : "false");
+        httpServer.send(200, "application/json", json);
+        return;
+    }
+
+    if (httpServer.method() == HTTP_POST) {
+        if (!initNVS()) {
+            httpServer.send(500, "application/json",
+                            "{\"error\":\"NVS unavailable\"}");
+            return;
+        }
+        bool hm = httpServer.hasArg("hmirror") &&
+                  httpServer.arg("hmirror") == "1";
+        bool vf = httpServer.hasArg("vflip") &&
+                  httpServer.arg("vflip") == "1";
+        g_nvs.putBool(TAMPER_NVS_KEY_HMIRROR, hm);
+        g_nvs.putBool(TAMPER_NVS_KEY_VFLIP, vf);
+        applyPersistedOrientation();
+        char json[96];
+        snprintf(json, sizeof(json),
+                 "{\"saved\":true,\"hmirror\":%s,\"vflip\":%s}",
+                 hm ? "true" : "false", vf ? "true" : "false");
+        httpServer.send(200, "application/json", json);
+        Serial.printf("[CAM] Orientation saved: hmirror=%d vflip=%d\n", hm, vf);
+        return;
+    }
+
     httpServer.send(405, "text/plain", "Method not allowed");
 }
 
@@ -1577,6 +1654,7 @@ bool initCamera() {
             s->set_saturation(s, 0);
         }
     }
+    applyPersistedOrientation();
     return true;
 }
 
@@ -1588,6 +1666,19 @@ bool isValidJpeg(const uint8_t* buf, size_t len) {
     return true;
 }
 
+
+// Apply persisted hmirror/vflip to the sensor. Safe to call on any
+// board with a sensor; no-ops if the sensor is null.
+static void applyPersistedOrientation() {
+    if (!g_nvsReady) return;
+    sensor_t* s = esp_camera_sensor_get();
+    if (!s) return;
+    bool hm = g_nvs.getBool(TAMPER_NVS_KEY_HMIRROR, false);
+    bool vf = g_nvs.getBool(TAMPER_NVS_KEY_VFLIP, false);
+    s->set_hmirror(s, hm ? 1 : 0);
+    s->set_vflip(s, vf ? 1 : 0);
+    Serial.printf("[CAM] Orientation: hmirror=%d vflip=%d\n", hm, vf);
+}
 
 
 
