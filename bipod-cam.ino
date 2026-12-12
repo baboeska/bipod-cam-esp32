@@ -2646,17 +2646,21 @@ void loop() {
 
                 if (!useSsid || !useSsid[0]) {
                     wifiRetryActive = false;
-                    continue;
                 }
+                else {
+                    WiFi.mode(WIFI_STA);
+                    WiFi.setSleep(true);
+                    WiFi.disconnect();
+                    WiFi.begin(useSsid, usePass);
+                    lastTrySecondary = !lastTrySecondary;
+                    wifiRetryActive = true;
+                    wifiRetryStartMs = millis();
 
-                WiFi.mode(WIFI_STA);
-                WiFi.setSleep(true);
-                WiFi.disconnect();
-                WiFi.begin(useSsid, usePass);
-                lastTrySecondary = !lastTrySecondary;
-                wifiRetryActive = true;
-                wifiRetryStartMs = millis();
-                Serial.printf("[WIFI] Starting bounded reconnect attempt to \"%s\"...\n", useSsid);
+                    Serial.printf(
+                        "[WIFI] Starting bounded reconnect attempt to \"%s\"...\n",
+                        useSsid
+                    );
+                }
             } else if (wifiRetryActive && millis() - wifiRetryStartMs >= 10000) {
                 WiFi.disconnect(true);
                 WiFi.mode(WIFI_OFF);
