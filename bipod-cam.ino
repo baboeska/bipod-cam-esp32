@@ -55,8 +55,8 @@
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* WIFI_SSID       = "Fraggles";
-const char* WIFI_PASSWORD   = "Jebus Jebus Jebus Jebus Jebus 12345!@#$%";
+const char* WIFI_SSID       = "Yours";
+const char* WIFI_PASSWORD   = "Yours";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
