@@ -1,159 +1,158 @@
 # BIPOD-CAM
 
-![bipod-cam](https://github.com/user-attachments/assets/eb52990d-6c26-4d07-9b8a-bf34c2a8066f)
+![bipod-cam](YOUR_IMAGE_HERE)
 
-> ⚠️ EXPERIMENTAL / IN DEVELOPMENT
->
-> BIPOD-CAM is designed for unattended camera deployments where reliability matters more than features. It is actively developed and may change between releases. Use at your own risk.
+> ESP32 camera firmware designed for unattended deployments.
 
-## What is BIPOD-CAM?
+BIPOD-CAM captures images to SD card, streams MJPEG to multiple clients, survives network outages, maintains time across reboots, and continues recording when disconnected.
 
-BIPOD-CAM is a resilient ESP32 camera firmware for unattended image capture, live streaming and edge-AI workflows.
+Ideal for:
 
-Unlike most ESP32 camera projects that focus solely on viewing a live stream, BIPOD-CAM is designed to keep recording through network outages, reboots, SD card events and long-term unattended operation.
-
-Key goals:
-
-- Capture first, network second.
-- Continue operating when disconnected.
-- Preserve image history and timestamps.
-- Minimize data loss during failures.
-- Provide useful diagnostics and forensic metadata.
-- Integrate with the wider BIPOD ecosystem.
+- Wildlife cameras
+- Farm gates
+- Driveways
+- Workshops
+- Remote properties
+- Research projects
+- Edge-AI image collection
 
 Supported hardware:
 
-- AI-Thinker ESP32-CAM
-- Seeed XIAO ESP32-S3 Sense
+✅ AI-Thinker ESP32-CAM
+
+✅ Seeed XIAO ESP32-S3 Sense
 
 ---
 
-## Features
+## Why BIPOD-CAM?
+
+Most ESP32 camera projects focus on live viewing.
+
+BIPOD-CAM focuses on surviving real-world deployments.
+
+If Wi-Fi fails, it continues recording.
+
+If NTP fails, image chronology is preserved.
+
+If power is interrupted, state is recovered.
+
+If storage fills, the ring buffer automatically manages space.
+
+No cloud services.
+
+No subscriptions.
+
+No vendor lock-in.
+
+Just a camera that keeps collecting images.
+
+---
+
+## Key Features
 
 ### Capture & Streaming
 
 - Multi-client MJPEG streaming (up to 6 clients)
-- Live browser and VLC viewing
+- Browser and VLC compatible
 - Snapshot endpoint
-- Manual snapshot trigger
+- Manual image trigger
 - JPEG integrity validation
-- PSRAM frame buffering
-- Independent client handling to prevent slow viewers affecting others
-
-### Timelapse Recording
-
-- Configurable SD-card timelapse capture
-- Date-based image storage
-- Automatic unsynced fallback folders
-- Safe write-then-rename workflow
-- Automatic cleanup of orphaned temporary files
 
 ### Reliability
 
-- FreeRTOS task-based architecture
+- FreeRTOS task architecture
 - Watchdog supervision
-- Automatic camera recovery
+- Automatic recovery from failures
 - Scheduled maintenance reboot
 - SD card removal detection
-- Automatic SD remount attempts
-- Persistent state recovery after reboot
+- Automatic remount attempts
 
-### Storage Management
+### Forensics & Provenance
 
-- Safe SD eject from web interface
-- Manual remount support
+- SHA-256 image hashing
+- Capture provenance sidecars
+- Reboot history logging
+- Persistent timestamps
+- Device metadata recording
+
+### Storage
+
+- Timelapse recording
+- Safe SD-card eject
 - Automatic ring-buffer cleanup
-- Active recording folders protected
-- Low-space recovery
-
-### Time Management
-
-- NTP synchronization
-- Persistent time recovery
-- Reboot history tracking
-- Boot counters
-- Time estimation during outages
+- Protected active recording folders
 
 ### Network Management
 
 - Web-based Wi-Fi configuration
 - Primary and secondary Wi-Fi profiles
-- Automatic fallback connection attempts
-- Optional static IP support
-- WPA3/PMF support
-- Wi-Fi credentials stored in NVS
+- WPA3 / PMF support
+- Static IP support
 
-### Forensics & Provenance
+### Audio Events (XIAO ESP32-S3 Sense)
 
-- SHA-256 hashing of captured images
-- XMP provenance sidecars
-- Capture metadata recording
-- Device metadata recording
-- Reboot history logging
-- Persistent capture state
-
-### Audio Event Capture (XIAO ESP32-S3 Sense)
-
-- Live audio stream
-- RMS-based noise detection
-- Audio-triggered snapshots
-- Cooldown protection
-- Daily trigger limits
+- Live audio streaming
+- RMS noise detection
+- Sound-triggered image capture
 
 ### Tamper Response
 
-Experimental dead-man's-switch functionality:
+Experimental capability to:
 
-- Tracks last successful network contact
-- Detects extended offline periods
-- Optional credential wipe capability
-- Silent evidence-recording mode
-- Continued capture without network services
-
-By default this feature operates in dry-run mode and does not erase credentials.
+- Monitor extended offline periods
+- Wipe stored Wi-Fi credentials
+- Enter silent evidence-recording mode
+- Continue image capture without network services
 
 ---
 
-## Typical Uses
+## Architecture
 
-- Wildlife monitoring
-- Farm gates
-- Driveways
-- Workshops
-- Equipment sheds
-- Remote properties
-- Construction sites
-- Research projects
-- Edge-AI image acquisition
-- Low-cost network camera deployments
+```text
+             Camera
+                │
+                ▼
+          BIPOD-CAM
+                │
+      ┌─────────┼─────────┐
+      │         │         │
+      ▼         ▼         ▼
+  MJPEG     Timelapse   Audio
+ Stream      Images     Events
+      │         │
+      └────┬────┘
+           ▼
+
+     BIPOD Ecosystem
+
+      bipod-live
+      bipod-video
+      bipod-image
+```
 
 ---
 
-## BIPOD Ecosystem
+## Example Deployment
 
-BIPOD-CAM acts as the image acquisition layer for the wider BIPOD platform.
+### Farm Gate Camera
 
-| Project | Purpose |
-|----------|----------|
-| **bipod-image** | Image classification and sorting |
-| **bipod-video** | Video event extraction |
-| **bipod-live** | Multi-camera recording and event management |
-| **bipod-rknn** | Rockchip NPU inference |
-| **bipod-ov** | OpenVINO image and video processing |
+Hardware:
 
-BIPOD-CAM supplies live MJPEG streams and captured images to downstream AI analysis systems.
+- XIAO ESP32-S3 Sense
+- 128GB microSD
+- Wi-Fi connection
+- 30-second timelapse interval
+
+Operation:
+
+- Captures images continuously.
+- Streams live MJPEG when connected.
+- Records locally when offline.
+- Automatically resumes network services when connectivity returns.
 
 ---
 
 ## Quick Start
-
-### 1. Install ESP32 Support
-
-Add the ESP32 board URL to Arduino IDE:
-
-```text
-https://espressif.github.io/arduino-esp32/package_esp32_index.json
-```
 
 Install:
 
@@ -161,63 +160,26 @@ Install:
 esp32 by Espressif Systems
 ```
 
-Recommended:
-
-```text
-v3.1.x
-```
-
-### 2. Select Your Board
-
-AI-Thinker:
+Select your board:
 
 ```cpp
 #define BOARD_AI_THINKER
 ```
 
-XIAO ESP32-S3 Sense:
+or
 
 ```cpp
 #define BOARD_XIAO_ESP32S3_SENSE
 ```
 
-### 3. Configure Wi-Fi
+Configure Wi-Fi:
 
 ```cpp
 const char* WIFI_SSID     = "YOUR_SSID";
 const char* WIFI_PASSWORD = "YOUR_PASSWORD";
 ```
 
-After initial setup, Wi-Fi settings can be updated through the web interface.
-
-### 4. Recommended Settings
-
-| Setting | Value |
-|----------|--------|
-| PSRAM | Enabled |
-| Partition Scheme | Huge APP |
-| CPU Frequency | 240 MHz |
-
-### 5. Upload & Boot
-
-Open Serial Monitor:
-
-```text
-115200 baud
-```
-
-Successful startup will display:
-
-```text
-[SD] Mounted
-[CAM] Initialisation successful
-[WIFI] Connected
-[NTP] Synced
-```
-
----
-
-## Web Interface
+Enable PSRAM and upload.
 
 Open:
 
@@ -225,120 +187,83 @@ Open:
 http://DEVICE_IP/
 ```
 
-Features:
+For detailed setup instructions see:
 
-- Live camera preview
-- Snapshot access
-- Snapshot trigger
-- SD safe eject
-- SD remount
-- Wi-Fi configuration
-- Camera orientation controls
-- Device status information
+```text
+docs/bipod-cam-reference.md
+```
 
 ---
 
-## Endpoints
+## HTTP Endpoints
 
-| Endpoint | Function |
-|-----------|-----------|
-| `/` | Web UI |
-| `/jpg` | Current JPEG snapshot |
-| `/trigger` | Queue immediate snapshot |
-| `/status` | JSON telemetry |
+| Endpoint | Purpose |
+|-----------|----------|
+| `/` | Web interface |
+| `/jpg` | Snapshot |
+| `/trigger` | Trigger capture |
+| `/status` | JSON status |
 | `/reboots` | Reboot history |
-| `/wifi` | Get/update Wi-Fi configuration |
-| `/orientation` | Get/update camera orientation |
+| `/wifi` | Wi-Fi management |
+| `/orientation` | Camera orientation |
 | `/eject` | Safe SD eject |
 | `/remount` | SD remount |
 | `:81/` | MJPEG stream |
 
 ---
 
-## Storage Layout
+## BIPOD Ecosystem
+
+| Project | Purpose |
+|----------|----------|
+| bipod-image | Image classification |
+| bipod-video | Video event extraction |
+| bipod-live | Multi-camera monitoring |
+| bipod-rknn | Rockchip NPU processing |
+| bipod-ov | OpenVINO processing |
+
+BIPOD-CAM provides image acquisition and streaming for the wider BIPOD ecosystem.
+
+---
+
+## Documentation
+
+Detailed documentation:
 
 ```text
-/
-├── bipod-state.txt
-├── reboot-history.log
-├── 2026-12-05/
-│   ├── image.jpg
-│   └── image.capture.xmp
-└── unsynced/
-    └── boot_12345/
+docs/bipod-cam-reference.md
 ```
 
-When time is valid, images are stored in date folders.
+Includes:
 
-When time is unavailable, images are stored in boot-specific folders until synchronization is restored.
-
----
-
-## Design Philosophy
-
-BIPOD-CAM is built around a simple principle:
-
-> A camera's primary job is to continue collecting images when everything else goes wrong.
-
-The firmware prioritizes:
-
-- Reliability over features
-- Capture over connectivity
-- Recovery over perfection
-- Practical deployment over benchmarks
-
----
-
-## Known Limitations
-
-- Experimental firmware
-- FAT32 SD cards only
-- No OTA updates
-- HTTPS not currently implemented
-- Web interface authentication not yet implemented
-- Tamper-response system remains experimental
-- Long-term field testing is ongoing
-
----
-
-## Acknowledgements
-
-Originally derived from Anatoli Arkhipenko's excellent:
-
-https://github.com/Arkhipenko/esp32-cam-mjpeg-multiclient
-
-Extended with:
-
-- Timelapse recording
-- SD persistence
-- Web management
-- Storage maintenance
+- Installation
+- Board configuration
+- SD-card setup
+- Timekeeping
+- FreeRTOS architecture
+- Telemetry reference
+- Wi-Fi management
 - Tamper response
-- Forensic metadata
-- Long-term unattended operation support
+- Troubleshooting
 
 ---
 
 ## License
 
-BIPOD-CAM additions are released under:
+Apache License 2.0
 
-- Apache License 2.0
+Derived in part from:
 
-Includes components derived from:
+https://github.com/Arkhipenko/esp32-cam-mjpeg-multiclient
 
-- esp32-cam-mjpeg-multiclient (BSD 3-Clause)
-
-See the repository license files for details.
+(BSD 3-Clause)
 
 ---
 
 ## Disclaimer
 
-BIPOD-CAM is an experimental open-source project intended for lawful and responsible use.
+BIPOD-CAM is intended for lawful and responsible use.
 
-Users are responsible for complying with all applicable privacy, surveillance, recording and data-retention laws within their jurisdiction.
+Users are responsible for complying with all applicable privacy, surveillance and recording laws within their jurisdiction.
 
-This software is provided **AS IS**, without warranty of any kind.
-
-Respect privacy. Record responsibly.
+Provided AS IS without warranty.
