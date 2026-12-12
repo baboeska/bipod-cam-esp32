@@ -13,12 +13,15 @@
     * Timelapse to SD card at fixed interval
     * Hot-swap SD support (safe eject via web)
     * Wi-Fi credentials editable via web
+    * Camera orientation (hmirror/vflip) editable via web, persisted to NVS
     * Dead man's switch: after 3 days offline + clean power cycle,
       credentials are wiped and the device enters silent
       evidence-recording mode.
     * Persistent time state + reboot history log (survives reboot via SD)
+    * On-device SHA-256 capture-provenance sidecar per snapshot
+    * Always-on noise-triggered snapshot (mic -> RMS -> SD)
     * Watchdog supervision on all critical tasks
-    * Xiao Sense microphone audio streaming
+    * Systemd notify support (Linux deployments)
 
   Change BOARD_* macro below to compile for the other board.
   ============================================================
@@ -44,13 +47,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
-#include "esp_mac.h"   
+#include "esp_mac.h"
 
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-#define BOARD_AI_THINKER
-//#define BOARD_XIAO_ESP32S3_SENSE
+//#define BOARD_AI_THINKER
+#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
@@ -132,10 +135,9 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define TAMPER_NVS_KEY_PASS2         "pass2"
 #define TAMPER_NVS_KEY_LAST_WIFI_OK  "last_wifi_ok"
 #define TAMPER_NVS_KEY_TAMPERED      "tampered"
-// FIX 4: monotonic boot counter persisted in NVS.
 #define TAMPER_NVS_KEY_BOOT_CTR      "boot_ctr"
-#define TAMPER_NVS_KEY_HMIRROR      "hmirror"
-#define TAMPER_NVS_KEY_VFLIP        "vflip"
+#define TAMPER_NVS_KEY_HMIRROR       "hmirror"
+#define TAMPER_NVS_KEY_VFLIP         "vflip"
 
 // Serial warning shown when entering stolen mode
 static const char* STOLEN_DEVICE_WARNING =
@@ -201,12 +203,12 @@ static const char* STOLEN_DEVICE_WARNING =
   #define PCLK_GPIO_NUM     13
   #define HAS_ONBOARD_MIC    1
   #define AUDIO_PORT         82
-  #define AUDIO_MAX_CLIENTS  MAX_CLIENTS  // 6 clients, matching MJPEG
+  #define AUDIO_MAX_CLIENTS  MAX_CLIENTS
   #define MIC_CLK_PIN        42
   #define MIC_DATA_PIN       41
-  #define AUDIO_SAMPLE_RATE  16000        // 16 kHz, 16-bit mono = 32 KB/s per client
-  #define AUDIO_CHUNK_BYTES  1024         // ~32 ms per chunk
-  #define AUDIO_GAIN         3            // Software gain multiplier (1 to 4)
+  #define AUDIO_SAMPLE_RATE  16000
+  #define AUDIO_CHUNK_BYTES  1024
+  #define AUDIO_GAIN         3
 #endif
 
 // ==========================================
@@ -225,7 +227,7 @@ static const char* STOLEN_DEVICE_WARNING =
 //
 // Per-snapshot SHA-256 is computed on-device using the ESP32-S3's
 // hardware SHA accelerator and stored both in the capture XMP block
-// and in the <stem>.capture.json sidecar. This is the integrity
+// and in the <stem>.capture.xmp sidecar. This is the integrity
 // guarantee: the file on the SD card is byte-identical to what the
 // ESP32 committed, independent of filesystem trust.
 #define CAPTURE_XMP_NS_URI       "https://github.com/baboeska/bipod-ov/ns/capture/1.0/"
@@ -243,7 +245,6 @@ static const char* STOLEN_DEVICE_WARNING =
 #define REBOOT_OVERHEAD_S          3
 #define STATE_MIN_INTERVAL_S       60
 #define STATE_MIN_INTERVAL_MS      (STATE_MIN_INTERVAL_S * 1000UL)
-// FIX 5: hard ceiling on how stale last_epoch may become on SD.
 #define STATE_FORCE_STALE_MS       (5UL * 60UL * 1000UL)
 
 #if defined(HAS_ONBOARD_MIC)
@@ -251,9 +252,9 @@ static const char* STOLEN_DEVICE_WARNING =
 #endif
 
 #if defined(HAS_ONBOARD_MIC)
-#define NOISE_RMS_THRESHOLD          2500.0f   // Tune after seeing live RMS values
-#define NOISE_TRIGGER_COOLDOWN_MS    60000UL  // At least 60s between noise triggers
-#define NOISE_MAX_DAILY_TRIGGERS     12       // Safety cap per 24h window
+#define NOISE_RMS_THRESHOLD          2500.0f
+#define NOISE_TRIGGER_COOLDOWN_MS    60000UL
+#define NOISE_MAX_DAILY_TRIGGERS     12
 #define NOISE_DAILY_WINDOW_MS        86400000UL
 #endif
 
@@ -306,9 +307,8 @@ static Preferences   g_nvs;
 static bool          g_nvsReady   = false;
 static volatile bool g_stolenMode = false;
 
-// FIX 2: set to true once checkTamperWipe() has been evaluated with a
-// trustworthy clock. Prevents the tamper check from firing on the
-// SD-seeded estimate, which can be minutes stale.
+// Set to true once checkTamperWipe() has been evaluated with a
+// trustworthy clock.
 static volatile bool g_tamperEvaluated = false;
 
 bool     ntpSynced = false;
@@ -344,12 +344,12 @@ static const uint8_t WAV_HEADER[44] = {
     'R','I','F','F',  0xFF,0xFF,0xFF,0x7F,
     'W','A','V','E',
     'f','m','t',' ',  16,0,0,0,
-    1,0,                                   // PCM
-    1,0,                                   // Mono
-    0x80,0x3E,0,0,                         // 16000 Hz
-    0x00,0x7D,0,0,                         // 32000 bytes/sec
-    2,0,                                   // Block align
-    16,0,                                  // 16-bit
+    1,0,
+    1,0,
+    0x80,0x3E,0,0,
+    0x00,0x7D,0,0,
+    2,0,
+    16,0,
     'd','a','t','a',  0xFF,0xFF,0xFF,0x7F
 };
 
@@ -364,7 +364,6 @@ static const char* AUDIO_HTTP_HEADER =
 // ==========================================
 // 9. FORWARD DECLARATIONS
 // ==========================================
-
 void handleHttpOrientation();
 
 bool tryRemountSD();
@@ -397,13 +396,16 @@ static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
 static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
                                    const char* ssid2, const char* pass2);
 
-
 // ESP32 capture-provenance helpers (defined in section 17a, used by
 // writeSnapshotToSD in section 16).
 static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
                                     char* out_hex, size_t out_hex_cap);
 static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
                                      const char* jpeg_sha256);
+
+// Camera orientation helper (defined in section 17, called from
+// initCamera and handleHttpOrientation).
+static void applyPersistedOrientation();
 
 // ==========================================
 // 10. SD SPACE CACHE
@@ -765,11 +767,9 @@ static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
     return wroteAny;
 }
 
-// FIX 1: sentinels: reject anything before 2025-01-01 so a garbage or
-// SD-seeded clock can't be mistaken for a real "success" timestamp.
-// (The old expression (2024-1900)*365*24*3600 evaluates to ~2094,
-// which accepted any plausible clock and defeated the guard.)
-#define EPOCH_SANITY_MIN 1735689600LL   /* 2025-01-01T00:00:00Z */
+// Reject anything before 2025-01-01 so a garbage or SD-seeded clock
+// can't be mistaken for a real "success" timestamp.
+#define EPOCH_SANITY_MIN 1735689600LL
 
 void recordWiFiSuccess() {
     if (!initNVS()) return;
@@ -884,7 +884,6 @@ void triggerNtpSync(bool waitBriefly) {
                 lastNtpRefreshMs = millis();
                 recordWiFiSuccess();
                 writeTimeState("ntp_synced");
-                // FIX 2: deferred tamper evaluation on first trustworthy clock.
                 if (!g_tamperEvaluated) {
                     g_tamperEvaluated = true;
                     if (checkTamperWipe()) {
@@ -912,7 +911,6 @@ void markNtpSuccessFromBackground() {
             lastNtpRefreshMs = millis();
             recordWiFiSuccess();
             writeTimeState("ntp_background_sync");
-            // FIX 2: deferred tamper evaluation on first trustworthy clock.
             if (!g_tamperEvaluated) {
                 g_tamperEvaluated = true;
                 if (checkTamperWipe()) {
@@ -1035,8 +1033,7 @@ void handleHttpRoot() {
         "    setMsg('rebooting (connection dropped as expected)', true);"
         "  }"
         "}"
-        "loadCurrentWifi();"
-                "async function loadOrientation(){"
+        "async function loadOrientation(){"
         "  try{"
         "    const r = await fetch('/orientation');"
         "    const j = await r.json();"
@@ -1055,6 +1052,7 @@ void handleHttpRoot() {
         "    setMsg('Orientation saved: ' + JSON.stringify(j), r.ok);"
         "  }catch(e){ setMsg('error: ' + e, false); }"
         "}"
+        "loadCurrentWifi();"
         "loadOrientation();"
         "</script>"
         "</body></html>";
@@ -1375,7 +1373,6 @@ bool initSD() {
 
     if (!SD_FS.exists("/unsynced")) SD_FS.mkdir("/unsynced");
 
-    // Sweep orphan .tmp files
     File root = SD_FS.open("/");
     if (root && root.isDirectory()) {
         File f = root.openNextFile();
@@ -1524,14 +1521,6 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     g_sdUsedBytes += ((uint64_t)len + 65535ULL) & ~65535ULL;
     totalSavedSnaps++;
 
-    // ==========================================
-    // CAPTURE-PROVENANCE (ESP32-side integrity guarantee)
-    // ==========================================
-    // Compute SHA-256 over the exact JPEG bytes we just committed, then
-    // write a standards-compliant XMP sidecar carrying that hash plus
-    // device/boot/clock provenance. The sidecar is a separate file so
-    // the JPEG bitstream is never modified — the hash is therefore the
-    // hash of the file as written, not of a post-processed version.
     {
         char snap_sha[65] = "";
         if (!compute_jpeg_sha256_hex(buf, len, snap_sha, sizeof(snap_sha))) {
@@ -1542,9 +1531,6 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
         uint8_t seg_buf[1536];
         int seg_len = build_capture_xmp_segment(seg_buf, sizeof(seg_buf), snap_sha);
         if (seg_len > 0) {
-            // Extract the XMP XML payload (strip the 4-byte APP1 header
-            // and the 29-byte XMP identifier) so the sidecar is plain
-            // XML that exiftool/grep can read directly.
             static const char XMP_HDR_S[] = "http://ns.adobe.com/xap/1.0/\x00";
             const size_t hdr_len = sizeof(XMP_HDR_S) - 1;
             if ((size_t)seg_len > 4 + hdr_len) {
@@ -1611,6 +1597,20 @@ bool tryRemountSD() {
 // ==========================================
 // 17. CAMERA INIT
 // ==========================================
+
+// Apply persisted hmirror/vflip to the sensor. Safe to call on any
+// board with a sensor; no-ops if the sensor is null.
+static void applyPersistedOrientation() {
+    if (!g_nvsReady) return;
+    sensor_t* s = esp_camera_sensor_get();
+    if (!s) return;
+    bool hm = g_nvs.getBool(TAMPER_NVS_KEY_HMIRROR, false);
+    bool vf = g_nvs.getBool(TAMPER_NVS_KEY_VFLIP, false);
+    s->set_hmirror(s, hm ? 1 : 0);
+    s->set_vflip(s, vf ? 1 : 0);
+    Serial.printf("[CAM] Orientation: hmirror=%d vflip=%d\n", hm, vf);
+}
+
 bool initCamera() {
     camera_config_t config = {};
     config.ledc_channel = LEDC_CHANNEL_0;
@@ -1667,29 +1667,10 @@ bool isValidJpeg(const uint8_t* buf, size_t len) {
 }
 
 
-// Apply persisted hmirror/vflip to the sensor. Safe to call on any
-// board with a sensor; no-ops if the sensor is null.
-static void applyPersistedOrientation() {
-    if (!g_nvsReady) return;
-    sensor_t* s = esp_camera_sensor_get();
-    if (!s) return;
-    bool hm = g_nvs.getBool(TAMPER_NVS_KEY_HMIRROR, false);
-    bool vf = g_nvs.getBool(TAMPER_NVS_KEY_VFLIP, false);
-    s->set_hmirror(s, hm ? 1 : 0);
-    s->set_vflip(s, vf ? 1 : 0);
-    Serial.printf("[CAM] Orientation: hmirror=%d vflip=%d\n", hm, vf);
-}
-
-
-
 // ==========================================
 // 17a. ESP32 CAPTURE-PROVENANCE
 // ==========================================
 
-// Compute SHA-256 of the JPEG bytes using the ESP32-S3 hardware
-// accelerator. Returns lowercase hex in `out_hex` (65 bytes incl. NUL).
-// Returns false on any failure so the caller can record "unavailable"
-// rather than silently omitting the integrity field.
 static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
                                     char* out_hex, size_t out_hex_cap) {
     if (!buf || len == 0 || !out_hex || out_hex_cap < 65) return false;
@@ -1721,10 +1702,6 @@ static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
     return true;
 }
 
-// Build a standards-compliant APP1 XMP segment carrying ESP32 capture
-// provenance. `jpeg_sha256` is the hex digest of the JPEG bytes this
-// segment describes (or "unavailable" if the hash step failed).
-// Returns the number of bytes written into `out`, or 0 on failure.
 static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
                                      const char* jpeg_sha256) {
     if (!out || out_cap < 256) return 0;
@@ -1746,9 +1723,6 @@ static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
         strftime(proc_iso, sizeof(proc_iso), "%Y-%m-%dT%H:%M:%S", &tmv);
     }
 
-    // XML-escape the boot reason (it is a fixed set of strings from
-    // resetReasonString(), so no user-controlled content can reach here,
-    // but escaping is cheap insurance against future changes).
     char boot_reason_esc[32] = "unknown";
     const char* src = g_state.last_boot_reason;
     size_t oi = 0;
@@ -1808,7 +1782,7 @@ static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
     if (n <= 0 || n >= (int)sizeof(xml)) return 0;
 
     static const char XMP_HDR[] = "http://ns.adobe.com/xap/1.0/\x00";
-    const size_t hdr_len = sizeof(XMP_HDR) - 1;  // 29 bytes, NUL included
+    const size_t hdr_len = sizeof(XMP_HDR) - 1;
     const size_t body_len = hdr_len + (size_t)n;
     const size_t total = 2 + 2 + body_len;
     if (total > out_cap || body_len + 2 > 65535) return 0;
@@ -1822,8 +1796,6 @@ static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
     memcpy(out + pos, xml, (size_t)n);   pos += (size_t)n;
     return (int)pos;
 }
-
-
 
 
 // ==========================================
@@ -1857,7 +1829,6 @@ void cameraCaptureTask(void* pvParameters) {
         consecutiveCameraFailures = 0;
         esp_task_wdt_reset();
 
-        // 1. Publish frame for streaming
         if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
             if (fb->len > sharedJpegCap) {
                 uint8_t* nb = (uint8_t*)heap_caps_realloc(sharedJpegBuf, fb->len + 2048,
@@ -1872,7 +1843,6 @@ void cameraCaptureTask(void* pvParameters) {
             xSemaphoreGive(frameMutex);
         }
 
-        // 2. Timelapse (SD write)
         if (sdReady && !sdEjected && !sdSnapPending &&
             (millis() - lastTimelapseQueueMs >= FALLBACK_INTERVAL_MS)) {
             if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
@@ -2039,7 +2009,7 @@ void streamPushTask(void* pvParameters) {
 
             size_t chunk = (remaining > CHUNK_SIZE) ? CHUNK_SIZE : remaining;
             size_t written = client.write(data, chunk);
-           
+
             if (written > 0) {
                 state.lastProgressMs = millis();
                 if (segment == 1) state.headerOffset += written;
@@ -2064,7 +2034,6 @@ void sdWriterTask(void* pvParameters) {
     while (true) {
         esp_task_wdt_reset();
 
-        // 1. Timelapse snapshot always takes priority
         if (sdSnapPending && !sdEjected) {
             if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
                 if (sdSnapPending && sdSnapBuf && sdSnapLen > 0 && sdReady && !sdEjected) {
@@ -2083,11 +2052,6 @@ void sdWriterTask(void* pvParameters) {
             }
         }
 
-        // 2. Periodic time-state save.
-        //    FIX 5: hard staleness ceiling. If last_epoch hasn't been
-        //    written in STATE_FORCE_STALE_MS, force a save even with a
-        //    pending snapshot. Losing one timelapse frame is better
-        //    than an unbounded gap in the tamper-relevant clock.
         unsigned long nowMs = millis();
         bool stateOverdue = (nowMs - lastStateWriteMs >= STATE_FORCE_STALE_MS);
         bool periodicDue = (nowMs - lastPeriodicStateMs >= PERIODIC_STATE_SAVE_MS);
@@ -2211,8 +2175,8 @@ void audioStreamTask(void* pvParameters) {
                     if (hSent == strlen(AUDIO_HTTP_HEADER) && wSent == sizeof(WAV_HEADER)) {
                         Serial.printf("[AUDIO] Client %d connected (%d/%d active)\n",
                                       i, countAudioClients(), AUDIO_MAX_CLIENTS);
-                        // FIX 3: disable modem sleep while any audio client
-                        // is listening. DTIM buffering adds 100-300ms jitter,
+                        // Disable modem sleep while any audio client is
+                        // listening. DTIM buffering adds 100-300ms jitter,
                         // which makes 32ms PCM chunks stutter badly.
                         WiFi.setSleep(false);
                         placed = true;
@@ -2228,7 +2192,7 @@ void audioStreamTask(void* pvParameters) {
             }
         }
 
-        // FIX 3: restore modem sleep when the last audio client leaves.
+        // Restore modem sleep when the last audio client leaves.
         static int s_prevActiveCount = 0;
         int activeCount = 0;
         for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
@@ -2246,11 +2210,12 @@ void audioStreamTask(void* pvParameters) {
         }
         s_prevActiveCount = activeCount;
 
-        if (activeCount == 0 || WiFi.status() != WL_CONNECTED) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
-
+        // ==========================================================
+        // Always drain I2S and compute RMS, independent of client
+        // count. The noise-trigger feature must fire even when
+        // nobody is listening to the audio stream — that is its
+        // entire purpose (catch loud events when unwatched).
+        // ==========================================================
         size_t bytesRead = I2S.readBytes((char*)pcmBuf, AUDIO_CHUNK_BYTES);
         if (bytesRead == 0) {
             vTaskDelay(pdMS_TO_TICKS(1));
@@ -2322,12 +2287,16 @@ void audioStreamTask(void* pvParameters) {
             }
         }
 
-        for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
-            if (audioClients[i] && audioClients[i].connected()) {
-                size_t written = audioClients[i].write(pcmBuf, bytesRead);
-                if (written == 0) {
-                    Serial.printf("[AUDIO] Client %d write stalled, closing\n", i);
-                    audioClients[i].stop();
+        // Fan out to audio clients only if any are connected and
+        // the station is online. The I2S read above is unconditional.
+        if (activeCount > 0 && WiFi.status() == WL_CONNECTED) {
+            for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
+                if (audioClients[i] && audioClients[i].connected()) {
+                    size_t written = audioClients[i].write(pcmBuf, bytesRead);
+                    if (written == 0) {
+                        Serial.printf("[AUDIO] Client %d write stalled, closing\n", i);
+                        audioClients[i].stop();
+                    }
                 }
             }
         }
@@ -2404,9 +2373,7 @@ void setup() {
         }
     }
 
-    // FIX 4: monotonic boot counter persisted in NVS.
-    // Collisions are impossible until 100k boots (~2700 years at
-    // 14-day cadence). Falls back to esp_random() if NVS is unavailable.
+    // Monotonic boot counter persisted in NVS.
     {
         uint32_t ctr = 0;
         if (g_nvsReady) {
@@ -2437,14 +2404,6 @@ void setup() {
     // ==========================================
     // TAMPER CHECK — before any network activity
     // ==========================================
-    //
-    // FIX 2: Only evaluate tamper when we have a real wall clock. On a
-    // cold boot the clock is seeded from last_epoch + REBOOT_OVERHEAD_S,
-    // which can be up to STATE_MIN_INTERVAL_S (60s) stale — fine for
-    // timestamps, not fine for deciding whether to wipe credentials.
-    // If the clock is untrustworthy, defer: the check will run again
-    // inside triggerNtpSync() / markNtpSuccessFromBackground() the
-    // moment the first successful sync lands.
     bool clockTrustworthy = ntpSuccessSinceBoot;
     if (!clockTrustworthy) {
         if (g_state.last_epoch > 0) {
@@ -2559,15 +2518,17 @@ void setup() {
 
         if (sdReady) writeTimeState("power_on");
 
-        httpServer.on("/",        HTTP_GET,  handleHttpRoot);
-        httpServer.on("/jpg",     HTTP_GET,  handleHttpJpg);
-        httpServer.on("/trigger", HTTP_GET,  handleHttpTrigger);
-        httpServer.on("/status",  HTTP_GET,  handleHttpStatus);
-        httpServer.on("/reboots", HTTP_GET,  handleHttpReboots);
-        httpServer.on("/eject",   HTTP_GET,  handleHttpEject);
-        httpServer.on("/remount", HTTP_GET,  handleHttpRemount);
-        httpServer.on("/wifi",    HTTP_GET,  handleHttpWifi);
-        httpServer.on("/wifi",    HTTP_POST, handleHttpWifi);
+        httpServer.on("/",           HTTP_GET,  handleHttpRoot);
+        httpServer.on("/jpg",        HTTP_GET,  handleHttpJpg);
+        httpServer.on("/trigger",    HTTP_GET,  handleHttpTrigger);
+        httpServer.on("/status",     HTTP_GET,  handleHttpStatus);
+        httpServer.on("/reboots",    HTTP_GET,  handleHttpReboots);
+        httpServer.on("/eject",      HTTP_GET,  handleHttpEject);
+        httpServer.on("/remount",    HTTP_GET,  handleHttpRemount);
+        httpServer.on("/wifi",       HTTP_GET,  handleHttpWifi);
+        httpServer.on("/wifi",       HTTP_POST, handleHttpWifi);
+        httpServer.on("/orientation",HTTP_GET,  handleHttpOrientation);
+        httpServer.on("/orientation",HTTP_POST, handleHttpOrientation);
         httpServer.begin();
         streamServer.begin();
         #if defined(HAS_ONBOARD_MIC)
@@ -2603,7 +2564,6 @@ void loop() {
 
     uint64_t uptimeMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
 
-    // Scheduled reboot
     if (uptimeMs >= scheduledRebootMs) {
         Serial.println("[SYS] 14-day scheduled maintenance reboot");
         persistBeforeReboot("scheduled");
@@ -2611,7 +2571,6 @@ void loop() {
         ESP.restart();
     }
 
-    // Wi-Fi reconnect (only if not stolen) — alternates profiles
     static bool lastTrySecondary = false;
     static bool wifiRetryActive = false;
     static unsigned long wifiRetryStartMs = 0;
@@ -2622,7 +2581,6 @@ void loop() {
                 g_wifiOnline = true;
                 WiFi.setSleep(true);
                 triggerNtpSync(true);
-                // FIX 2: deferred tamper evaluation on first trustworthy clock.
                 if (!g_tamperEvaluated && ntpSuccessSinceBoot) {
                     g_tamperEvaluated = true;
                     if (checkTamperWipe()) {
