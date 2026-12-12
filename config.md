@@ -587,6 +587,24 @@ Timelapse: 20 seconds
 Audio Trigger: Enabled
 ```
 
+## Deployment Checklist
+
+Before field deployment:
+
+- PSRAM enabled
+- Camera functioning correctly
+- SD card tested
+- Timelapse captures verified
+- Time synchronization verified
+- Wi-Fi reconnect tested
+- Safe eject tested
+- Power supply validated
+- Tamper settings reviewed
+
+Recommended burn-in period:
+
+- 24–48 hours continuous operation
+
 ---
 
 # Troubleshooting
@@ -640,8 +658,12 @@ Check:
 - Long-term field validation in progress
 - Tamper response remains experimental
 
-For project overview and architecture, see:
+---
 
-```text
-README.md
-```
+## Additional Documentation
+
+Project overview and architecture:
+
+- ../README.md
+
+Forensics, telemetry and API documentation may be provided in future reference guides.
