@@ -136,6 +136,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define TAMPER_NVS_KEY_LAST_WIFI_OK  "last_wifi_ok"
 #define TAMPER_NVS_KEY_TAMPERED      "tampered"
 #define TAMPER_NVS_KEY_BOOT_CTR      "boot_ctr"
+#define TAMPER_NVS_KEY_FACTORY_SEEDED "factory_seeded"
 #define TAMPER_NVS_KEY_HMIRROR       "hmirror"
 #define TAMPER_NVS_KEY_VFLIP         "vflip"
 
@@ -2454,9 +2455,37 @@ void setup() {
             ssid2, sizeof(ssid2), pass2, sizeof(pass2));
 
         if (!haveProfiles) {
-            strncpy(ssid1, WIFI_SSID, sizeof(ssid1) - 1);
-            strncpy(pass1, WIFI_PASSWORD, sizeof(pass1) - 1);
-            Serial.println("[WIFI] No NVS profiles, using compile-time as primary");
+
+            bool seededAlready =
+                g_nvsReady &&
+                g_nvs.getBool(TAMPER_NVS_KEY_FACTORY_SEEDED, false);
+
+            if (!seededAlready &&
+                WIFI_SSID[0] != '\0') {
+
+                Serial.println("[WIFI] First boot detected, seeding factory credentials into NVS");
+
+                saveStoredWiFiProfiles(
+                    WIFI_SSID,
+                    WIFI_PASSWORD,
+                    "",
+                    ""
+                );
+
+                g_nvs.putBool(TAMPER_NVS_KEY_FACTORY_SEEDED, true);
+
+                haveProfiles = loadStoredWiFiProfiles(
+                    ssid1, sizeof(ssid1),
+                    pass1, sizeof(pass1),
+                    ssid2, sizeof(ssid2),
+                    pass2, sizeof(pass2)
+                );
+            }
+
+            if (!haveProfiles) {
+                Serial.println("[WIFI] No stored profiles available");
+            }
+
         } else {
             Serial.printf("[WIFI] NVS profiles: primary=\"%s\" secondary=\"%s\"\n",
                           ssid1[0] ? ssid1 : "(none)",
@@ -2611,7 +2640,13 @@ void loop() {
                 } else if (s1[0]) {
                     useSsid = s1; usePass = p1;
                 } else {
-                    useSsid = WIFI_SSID; usePass = WIFI_PASSWORD;
+                    useSsid = nullptr;
+                    usePass = nullptr;
+                }
+
+                if (!useSsid || !useSsid[0]) {
+                    wifiRetryActive = false;
+                    continue;
                 }
 
                 WiFi.mode(WIFI_STA);
