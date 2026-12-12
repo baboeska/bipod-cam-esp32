@@ -18,7 +18,7 @@
       evidence-recording mode.
     * Persistent time state + reboot history log (survives reboot via SD)
     * Watchdog supervision on all critical tasks
-    * Systemd notify support (Linux deployments)
+    * Xiao Sense microphone audio streaming
 
   Change BOARD_* macro below to compile for the other board.
   ============================================================
