@@ -89,11 +89,32 @@ Just a camera that keeps collecting images.
 - WPA3 / PMF support
 - Static IP support
 
-### Audio Events (XIAO ESP32-S3 Sense)
+### Audio Event Capture (XIAO ESP32-S3 Sense)
+
+BIPOD-CAM can use the onboard microphone to monitor ambient noise levels.
+
+When sound exceeds a configurable RMS threshold, the firmware automatically captures and saves the latest camera image to SD card.
+
+Features include:
 
 - Live audio streaming
-- RMS noise detection
+- RMS-based noise detection
 - Sound-triggered image capture
+- Configurable trigger threshold
+- Trigger cooldown protection
+- Daily trigger limits
+- Fully autonomous operation
+
+This allows the camera to automatically capture visual evidence of unexpected events, even when nobody is actively viewing the stream.
+
+Typical uses include:
+
+- Vehicle arrivals
+- Gates opening or closing
+- Workshop activity
+- Wildlife movement
+- Equipment operation
+- Unexpected impacts or disturbances
 
 ### Tamper Response
 
@@ -109,25 +130,38 @@ Experimental capability to:
 ## Architecture
 
 ```text
-             Camera
-                │
-                ▼
-          BIPOD-CAM
-                │
-      ┌─────────┼─────────┐
-      │         │         │
-      ▼         ▼         ▼
-  MJPEG     Timelapse   Audio
- Stream      Images     Events
-      │         │
-      └────┬────┘
-           ▼
+## Architecture
 
-     BIPOD Ecosystem
+```text
+                    Camera
+                       │
+                       ▼
+                 BIPOD-CAM
+                       │
+        ┌──────────────┼──────────────┐
+        │              │              │
+        ▼              ▼              ▼
+    MJPEG Stream   Timelapse      Event
+                    Capture     Snapshots
+                                   ▲
+                                   │
+                         ┌─────────┴─────────┐
+                         │                   │
+                         ▼                   ▼
+                    HTTP Trigger      Audio Trigger
+                                           │
+                                           ▼
+                                   RMS Analysis
+                                      (XIAO)
+                                           
+                       ▼
 
-      bipod-live
-      bipod-video
-      bipod-image
+                BIPOD Ecosystem
+
+                 bipod-live
+                 bipod-video
+                 bipod-image
+```
 ```
 
 ---
