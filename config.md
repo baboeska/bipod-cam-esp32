@@ -359,7 +359,8 @@ Recommended card sizes:
 | 32GB | ✅ |
 | 64GB | ✅ |
 | 128GB | ✅ |
-| 256GB | ✅ |
+
+Larger FAT32-formatted cards may also function, but have not been extensively tested.
 
 Avoid low-quality or counterfeit cards.
 
