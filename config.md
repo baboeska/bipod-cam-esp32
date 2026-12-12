@@ -4,43 +4,47 @@ This guide covers installation, board configuration, SD card preparation, Wi-Fi 
 
 ---
 
+> Looking for a project overview, features and architecture?
+>
+> Return to [README.md](../README.md)
+
 # Table of Contents
 
-- #supported-hardware
-- #arduino-ide-setup
-  - #install-esp32-support
-- #board-configuration
-  - #ai-thinker-esp32-cam
-  - #xiao-esp32-s3-sense
-- #select-target-board
-- #initial-wi-fi-configuration
-- #optional-static-ip-configuration
-- #camera-configuration
-  - #resolution
-  - #jpeg-quality
-- #timelapse-configuration
-- #mjpeg-streaming-configuration
-- #storage-configuration
-  - #minimum-free-space
-- #sd-card-preparation
-- #ai-thinker-upload-procedure
-- #xiao-esp32-s3-upload-procedure
-- #first-startup
-- #accessing-the-camera
-- #camera-orientation
-- #audio-event-capture-xiao-esp32-s3-sense
-- #time-synchronization
-- #tamper-response
-- #recommended-deployments
-  - #farm-gate
-  - #wildlife-camera
-  - #workshop-camera
-- #troubleshooting
-  - #camera-init-failed
-  - #sd-mount-failed
-  - #repeated-brownouts
-  - #wi-fi-wont-connect
-- #known-limitations
+- [Supported Hardware](#supported-hardware)
+- [Arduino IDE Setup](#arduino-ide-setup)
+  - [Install ESP32 Support](#install-esp32-support)
+- [Board Configuration](#board-configuration)
+  - [AI-Thinker ESP32-CAM](#ai-thinker-esp32-cam)
+  - [XIAO ESP32-S3 Sense](#xiao-esp32-s3-sense)
+- [Select Target Board](#select-target-board)
+- [Initial Wi-Fi Configuration](#initial-wi-fi-configuration)
+- [Important Configuration Options](#important-configuration-options)
+- [Recommended Defaults](#recommended-defaults)
+- [Optional Static IP Configuration](#optional-static-ip-configuration)
+- [Camera Configuration](#camera-configuration)
+  - [Resolution](#resolution)
+  - [JPEG Quality](#jpeg-quality)
+- [Timelapse Configuration](#timelapse-configuration)
+- [MJPEG Streaming Configuration](#mjpeg-streaming-configuration)
+- [Storage Configuration](#storage-configuration)
+  - [Minimum Free Space](#minimum-free-space)
+- [SD Card Preparation](#sd-card-preparation)
+- [AI-Thinker Upload Procedure](#ai-thinker-upload-procedure)
+- [XIAO ESP32-S3 Upload Procedure](#xiao-esp32-s3-upload-procedure)
+- [First Startup](#first-startup)
+- [Accessing the Camera](#accessing-the-camera)
+- [Camera Orientation](#camera-orientation)
+- [Audio Event Capture](#audio-event-capture-xiao-esp32-s3-sense)
+- [Audio Trigger Configuration](#audio-trigger-configuration)
+- [Time Synchronization](#time-synchronization)
+- [Tamper Response](#tamper-response)
+- [Recommended Deployments](#recommended-deployments)
+  - [Farm Gate](#farm-gate)
+  - [Wildlife Camera](#wildlife-camera)
+  - [Workshop Camera](#workshop-camera)
+- [Deployment Checklist](#deployment-checklist)
+- [Troubleshooting](#troubleshooting)
+- [Known Limitations](#known-limitations)
 
 # Supported Hardware
 
