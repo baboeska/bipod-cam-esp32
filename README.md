@@ -1,6 +1,6 @@
 # BIPOD-CAM
 
-![bipod-cam](YOUR_IMAGE_HERE)
+![bipod-cam]
 
 > ESP32 camera firmware designed for unattended deployments.
 
