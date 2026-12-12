@@ -58,8 +58,15 @@
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* WIFI_SSID       = "Yours";
-const char* WIFI_PASSWORD   = "Yours";
+const char* FACTORY_SSID1 = "FarmWiFi";
+const char* FACTORY_PASS1 = "password1";
+
+const char* FACTORY_SSID2 = "Starlink";
+const char* FACTORY_PASS2 = "password2";
+
+// Note - these will exist in ram on the device but not be usable after tamper switch.
+
+
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
@@ -2461,15 +2468,15 @@ void setup() {
                 g_nvs.getBool(TAMPER_NVS_KEY_FACTORY_SEEDED, false);
 
             if (!seededAlready &&
-                WIFI_SSID[0] != '\0') {
+                FACTORY_SSID[0] != '\0') {
 
                 Serial.println("[WIFI] First boot detected, seeding factory credentials into NVS");
 
                 saveStoredWiFiProfiles(
-                    WIFI_SSID,
-                    WIFI_PASSWORD,
-                    "",
-                    ""
+                    FACTORY_SSID1,
+                    FACTORY_PASS1,
+                    FACTORY_SSID2,
+                    FACTORY_PASS2
                 );
 
                 g_nvs.putBool(TAMPER_NVS_KEY_FACTORY_SEEDED, true);
