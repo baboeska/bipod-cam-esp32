@@ -44,6 +44,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
+#include "esp_mac.h"   
 
 // ==========================================
 // BOARD SELECTION — change this line
@@ -1609,8 +1610,6 @@ static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
         mbedtls_sha256_free(&ctx);
         return false;
     }
-    // mbedtls_sha256_update takes unsigned char* in modern IDF;
-    // const_cast is safe because the implementation does not write.
     if (mbedtls_sha256_update(&ctx, buf, len) != 0) {
         mbedtls_sha256_free(&ctx);
         return false;
@@ -1621,10 +1620,11 @@ static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
     }
     mbedtls_sha256_free(&ctx);
 
-    static const char* HEX = "0123456789abcdef";
+    // NB: cannot name this `HEX` — Print.h defines HEX as 16.
+    static const char* HEX_CHARS = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
-        out_hex[i * 2]     = HEX[(digest[i] >> 4) & 0x0F];
-        out_hex[i * 2 + 1] = HEX[digest[i] & 0x0F];
+        out_hex[i * 2]     = HEX_CHARS[(digest[i] >> 4) & 0x0F];
+        out_hex[i * 2 + 1] = HEX_CHARS[digest[i] & 0x0F];
     }
     out_hex[64] = '\0';
     return true;
