@@ -64,7 +64,10 @@ const char* FACTORY_PASS1 = "password1";
 const char* FACTORY_SSID2 = "Starlink";
 const char* FACTORY_PASS2 = "password2";
 
-// Note - these will exist in ram on the device but not be usable after tamper switch.
+// Note:
+// These factory credentials are compiled into the firmware image.
+// They are only used during first-boot provisioning and are copied
+// into NVS. After tamper wipe the firmware will not recreate them.
 
 
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
@@ -2468,7 +2471,7 @@ void setup() {
                 g_nvs.getBool(TAMPER_NVS_KEY_FACTORY_SEEDED, false);
 
             if (!seededAlready &&
-                FACTORY_SSID[0] != '\0') {
+                FACTORY_SSID1[0] != '\0') {
 
                 Serial.println("[WIFI] First boot detected, seeding factory credentials into NVS");
 
