@@ -14,14 +14,14 @@
     * Hot-swap SD support (safe eject via web)
     * Wi-Fi credentials editable via web
     * Camera orientation (hmirror/vflip) editable via web, persisted to NVS
-    * Dead man's switch: after 3 days offline + clean power cycle,
+    * Dead man's switch: after 3 days offline (tracked via wall clock
+      and/or reset-to-zero offline counter) + clean power cycle,
       credentials are wiped and the device enters silent
       evidence-recording mode.
     * Persistent time state + reboot history log (survives reboot via SD)
     * On-device SHA-256 capture-provenance sidecar per snapshot
-    * Always-on noise-triggered snapshot (mic -> RMS -> SD)
+    * Always-on noise-triggered snapshot (mic -> RMS -> SD, up to 12/day)
     * Watchdog supervision on all critical tasks
-    * Systemd notify support (Linux deployments)
 
   Change BOARD_* macro below to compile for the other board.
   ============================================================
@@ -52,8 +52,8 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-//#define BOARD_AI_THINKER
-#define BOARD_XIAO_ESP32S3_SENSE
+#define BOARD_AI_THINKER
+//#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
@@ -68,7 +68,6 @@ const char* FACTORY_PASS2 = "password2";
 // These factory credentials are compiled into the firmware image.
 // They are only used during first-boot provisioning and are copied
 // into NVS. After tamper wipe the firmware will not recreate them.
-
 
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
@@ -138,17 +137,18 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 // device tries primary first, then secondary on failure.
 // Both SSIDs are readable via the web interface.
 // NEITHER password is ever returned by GET — only accepted by POST.
-#define TAMPER_NVS_NAMESPACE         "bipodcfg"
-#define TAMPER_NVS_KEY_SSID1         "ssid1"
-#define TAMPER_NVS_KEY_PASS1         "pass1"
-#define TAMPER_NVS_KEY_SSID2         "ssid2"
-#define TAMPER_NVS_KEY_PASS2         "pass2"
-#define TAMPER_NVS_KEY_LAST_WIFI_OK  "last_wifi_ok"
-#define TAMPER_NVS_KEY_TAMPERED      "tampered"
-#define TAMPER_NVS_KEY_BOOT_CTR      "boot_ctr"
+#define TAMPER_NVS_NAMESPACE          "bipodcfg"
+#define TAMPER_NVS_KEY_SSID1          "ssid1"
+#define TAMPER_NVS_KEY_PASS1          "pass1"
+#define TAMPER_NVS_KEY_SSID2          "ssid2"
+#define TAMPER_NVS_KEY_PASS2          "pass2"
+#define TAMPER_NVS_KEY_LAST_WIFI_OK   "last_wifi_ok"
+#define TAMPER_NVS_KEY_OFFLINE_SECS   "offline_secs"
+#define TAMPER_NVS_KEY_TAMPERED       "tampered"
+#define TAMPER_NVS_KEY_BOOT_CTR       "boot_ctr"
 #define TAMPER_NVS_KEY_FACTORY_SEEDED "factory_seeded"
-#define TAMPER_NVS_KEY_HMIRROR       "hmirror"
-#define TAMPER_NVS_KEY_VFLIP         "vflip"
+#define TAMPER_NVS_KEY_HMIRROR        "hmirror"
+#define TAMPER_NVS_KEY_VFLIP          "vflip"
 
 // Serial warning shown when entering stolen mode
 static const char* STOLEN_DEVICE_WARNING =
@@ -225,24 +225,8 @@ static const char* STOLEN_DEVICE_WARNING =
 // ==========================================
 // 5a. ESP32 CAPTURE-PROVENANCE XMP
 // ==========================================
-//
-// The ESP32 writes a standards-compliant APP1 XMP segment using the
-// same header prefix as the PC-side detection pipeline
-// ("http://ns.adobe.com/xap/1.0/\x00"), but under a separate XML
-// namespace (bipod-capture) so the two never collide on tag names.
-//
-// bipod_forensic.py's _strip_bipod_app1_segments() is taught to skip
-// any APP1 XMP segment whose payload contains <bipod-capture: — see the
-// matching change in that file. That preserves the ESP32's capture
-// provenance when the PC pipeline re-stamps detection metadata.
-//
-// Per-snapshot SHA-256 is computed on-device using the ESP32-S3's
-// hardware SHA accelerator and stored both in the capture XMP block
-// and in the <stem>.capture.xmp sidecar. This is the integrity
-// guarantee: the file on the SD card is byte-identical to what the
-// ESP32 committed, independent of filesystem trust.
 #define CAPTURE_XMP_NS_URI       "https://github.com/baboeska/bipod-ov/ns/capture/1.0/"
-#define CAPTURE_FIRMWARE_VERSION "4.24-capture"
+#define CAPTURE_FIRMWARE_VERSION "4.25-capture"
 
 // ==========================================
 // 7. PERSISTENT TIME STATE & REBOOT LOG
@@ -288,6 +272,7 @@ struct TimeState {
 static TimeState         g_state;
 static SemaphoreHandle_t stateMutex = NULL;
 static unsigned long     lastStateWriteMs = 0;
+static volatile bool     g_pendingStateSave = false;
 
 // ==========================================
 // 8. GLOBALS
@@ -314,13 +299,18 @@ volatile uint64_t g_sdTotalBytes = 0;
 volatile uint64_t g_sdUsedBytes  = 0;
 
 // NVS + tamper state
-static Preferences   g_nvs;
-static bool          g_nvsReady   = false;
-static volatile bool g_stolenMode = false;
+static Preferences       g_nvs;
+static SemaphoreHandle_t nvsMutex     = NULL;
+static bool              g_nvsReady   = false;
+static volatile bool     g_stolenMode = false;
 
-// Set to true once checkTamperWipe() has been evaluated with a
-// trustworthy clock.
-static volatile bool g_tamperEvaluated = false;
+// Set to true once checkTamperWipe() has been evaluated with NTP
+static volatile bool     g_tamperNtpEvaluated = false;
+
+// Reset-to-zero offline counter (persisted across reboots in NVS)
+static uint64_t          g_persistedOfflineSecs = 0;
+static uint64_t          g_offlineAccumMs       = 0;
+static uint64_t          g_lastOfflineTickMs    = 0;
 
 bool     ntpSynced = false;
 bool     ntpSuccessSinceBoot = false;
@@ -346,7 +336,7 @@ static const char* FRAME_HEADER =
   "Content-Type: image/jpeg\r\n"
   "Content-Length: %u\r\n\r\n";
 
-  #if defined(HAS_ONBOARD_MIC)
+#if defined(HAS_ONBOARD_MIC)
 I2SClass I2S;
 WiFiServer audioServer(AUDIO_PORT);
 WiFiClient audioClients[AUDIO_MAX_CLIENTS];
@@ -384,8 +374,11 @@ void persistBeforeReboot(const char* reason);
 static void appendRebootLog(const char* hw_reason, const char* prev_self_reason);
 static String readRebootLogTail(size_t maxLines);
 bool initNVS();
+void updateOfflineTracker(bool connected);
+uint64_t getCurrentOfflineSecs();
+void persistOfflineSecsToNVS();
 void recordWiFiSuccess();
-bool checkTamperWipe();
+bool checkTamperWipe(bool hasTrustedNtpClock);
 void enterStolenMode();
 void refreshSdSpaceCache();
 uint64_t getCachedFreeMB();
@@ -407,15 +400,10 @@ static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
 static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
                                    const char* ssid2, const char* pass2);
 
-// ESP32 capture-provenance helpers (defined in section 17a, used by
-// writeSnapshotToSD in section 16).
 static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
                                     char* out_hex, size_t out_hex_cap);
 static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
                                      const char* jpeg_sha256);
-
-// Camera orientation helper (defined in section 17, called from
-// initCamera and handleHttpOrientation).
 static void applyPersistedOrientation();
 
 // ==========================================
@@ -431,7 +419,6 @@ uint64_t getCachedFreeMB() {
     uint64_t usd = g_sdUsedBytes;
     return (tot > usd) ? ((tot - usd) / (1024ULL * 1024ULL)) : 0;
 }
-
 
 // ==========================================
 // 11. TIME STATE PERSISTENCE & REBOOT LOG
@@ -499,19 +486,23 @@ bool writeTimeState(const char* boot_reason) {
         strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &tmv);
     }
 
-    char buf[384];
+    uint64_t offSecs = getCurrentOfflineSecs();
+
+    char buf[420];
     int n = snprintf(buf, sizeof(buf),
         "last_epoch=%lld\n"
         "last_iso=%s\n"
         "sync_epoch=%lld\n"
         "reboots_since_sync=%lu\n"
         "total_boots=%lu\n"
+        "offline_secs=%llu\n"
         "last_boot_reason=%s\n"
         "last_folder=%s\n",
         (long long)now_epoch, iso,
         (long long)g_state.sync_epoch,
         (unsigned long)g_state.reboots_since_sync,
         (unsigned long)g_state.total_boots,
+        (unsigned long long)offSecs,
         boot_reason ? boot_reason : "unknown",
         lastUsedFolder);
 
@@ -533,6 +524,8 @@ bool writeTimeState(const char* boot_reason) {
 }
 
 void persistBeforeReboot(const char* reason) {
+    updateOfflineTracker(WiFi.status() == WL_CONNECTED);
+    persistOfflineSecsToNVS();
     if (sdReady) writeTimeState(reason);
 }
 
@@ -562,15 +555,16 @@ static void appendRebootLog(const char* hw_reason, const char* prev_self_reason)
         strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tmv);
     }
 
-    char line[220];
+    char line[256];
     int n = snprintf(
         line, sizeof(line),
-        "ts=%s boot=%lu hw_reset=%s prev_reason=%s last_epoch=%lld stolen=%d\n",
+        "ts=%s boot=%lu hw_reset=%s prev_reason=%s last_epoch=%lld offline_secs=%llu stolen=%d\n",
         ts,
         (unsigned long)g_state.total_boots,
         hw_reason ? hw_reason : "unknown",
         (prev_self_reason && prev_self_reason[0]) ? prev_self_reason : "none",
         (long long)g_state.last_epoch,
+        (unsigned long long)getCurrentOfflineSecs(),
         g_stolenMode ? 1 : 0
     );
 
@@ -645,7 +639,7 @@ static String readRebootLogTail(size_t maxLines) {
 }
 
 // ==========================================
-// 12. NVS CREDENTIAL MANAGEMENT
+// 12. NVS CREDENTIAL & OFFLINE COUNTER MANAGEMENT
 // ==========================================
 bool initNVS() {
     if (g_nvsReady) return true;
@@ -655,6 +649,45 @@ bool initNVS() {
     }
     g_nvsReady = true;
     return true;
+}
+
+void updateOfflineTracker(bool connected) {
+    uint64_t nowMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
+    if (g_lastOfflineTickMs == 0) {
+        g_lastOfflineTickMs = nowMs;
+    }
+
+    if (connected) {
+        if (g_persistedOfflineSecs != 0 || g_offlineAccumMs != 0) {
+            g_persistedOfflineSecs = 0;
+            g_offlineAccumMs = 0;
+            persistOfflineSecsToNVS();
+            Serial.println("[BOMB] Wi-Fi connected — offline counter reset to 0");
+        }
+        g_lastOfflineTickMs = nowMs;
+    } else {
+        if (nowMs >= g_lastOfflineTickMs) {
+            g_offlineAccumMs += (nowMs - g_lastOfflineTickMs);
+        }
+        g_lastOfflineTickMs = nowMs;
+    }
+}
+
+uint64_t getCurrentOfflineSecs() {
+    return g_persistedOfflineSecs + (g_offlineAccumMs / 1000ULL);
+}
+
+void persistOfflineSecsToNVS() {
+    if (!initNVS()) return;
+    if (nvsMutex && xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
+
+    uint64_t totalOffline = getCurrentOfflineSecs();
+    uint64_t stored = g_nvs.getULong64(TAMPER_NVS_KEY_OFFLINE_SECS, 0);
+    if (stored != totalOffline) {
+        g_nvs.putULong64(TAMPER_NVS_KEY_OFFLINE_SECS, totalOffline);
+    }
+
+    if (nvsMutex) xSemaphoreGive(nvsMutex);
 }
 
 // ==========================================
@@ -708,7 +741,9 @@ static void logBootReason() {
 
     Serial.println("----------------------------------------");
     Serial.printf("[BOOT] Reset reason: %s (%s)\n", reason, category);
-    Serial.printf("[BOOT] Boot #%lu\n", (unsigned long)g_state.total_boots);
+    Serial.printf("[BOOT] Boot #%lu | Offline counter: %llus\n",
+                  (unsigned long)g_state.total_boots,
+                  (unsigned long long)getCurrentOfflineSecs());
     if (g_state.last_boot_reason[0] != '\0') {
         Serial.printf("[BOOT] Previous boot reason (self-recorded): %s\n",
                       g_state.last_boot_reason);
@@ -721,11 +756,14 @@ static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
                                    char* ssid2, size_t ssid2_len,
                                    char* pass2, size_t pass2_len) {
     if (!initNVS()) return false;
+    if (nvsMutex && xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(100)) != pdTRUE) return false;
 
     String s1 = g_nvs.getString(TAMPER_NVS_KEY_SSID1, "");
     String p1 = g_nvs.getString(TAMPER_NVS_KEY_PASS1, "");
     String s2 = g_nvs.getString(TAMPER_NVS_KEY_SSID2, "");
     String p2 = g_nvs.getString(TAMPER_NVS_KEY_PASS2, "");
+
+    if (nvsMutex) xSemaphoreGive(nvsMutex);
 
     if (s1.length() > 0 && s1.length() < ssid1_len) {
         strncpy(ssid1, s1.c_str(), ssid1_len - 1);
@@ -758,24 +796,36 @@ static bool loadStoredWiFiProfiles(char* ssid1, size_t ssid1_len,
 static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
                                    const char* ssid2, const char* pass2) {
     if (!initNVS()) return false;
+    if (nvsMutex && xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(200)) != pdTRUE) return false;
 
-    bool wroteAny = false;
+    bool ok = false;
 
     if (ssid1 && ssid1[0]) {
         if (g_nvs.putString(TAMPER_NVS_KEY_SSID1, ssid1) > 0 &&
-            g_nvs.putString(TAMPER_NVS_KEY_PASS1, pass1 ? pass1 : "") > 0) {
-            wroteAny = true;
+            g_nvs.putString(TAMPER_NVS_KEY_PASS1, pass1 ? pass1 : "") >= 0) {
+            ok = true;
             Serial.printf("[NVS] Saved primary Wi-Fi (SSID=\"%s\")\n", ssid1);
         }
+    } else {
+        g_nvs.remove(TAMPER_NVS_KEY_SSID1);
+        g_nvs.remove(TAMPER_NVS_KEY_PASS1);
+        Serial.println("[NVS] Cleared primary Wi-Fi profile");
     }
+
     if (ssid2 && ssid2[0]) {
         if (g_nvs.putString(TAMPER_NVS_KEY_SSID2, ssid2) > 0 &&
-            g_nvs.putString(TAMPER_NVS_KEY_PASS2, pass2 ? pass2 : "") > 0) {
-            wroteAny = true;
+            g_nvs.putString(TAMPER_NVS_KEY_PASS2, pass2 ? pass2 : "") >= 0) {
+            ok = true;
             Serial.printf("[NVS] Saved secondary Wi-Fi (SSID=\"%s\")\n", ssid2);
         }
+    } else {
+        g_nvs.remove(TAMPER_NVS_KEY_SSID2);
+        g_nvs.remove(TAMPER_NVS_KEY_PASS2);
+        Serial.println("[NVS] Cleared secondary Wi-Fi profile");
     }
-    return wroteAny;
+
+    if (nvsMutex) xSemaphoreGive(nvsMutex);
+    return ok;
 }
 
 // Reject anything before 2025-01-01 so a garbage or SD-seeded clock
@@ -784,15 +834,20 @@ static bool saveStoredWiFiProfiles(const char* ssid1, const char* pass1,
 
 void recordWiFiSuccess() {
     if (!initNVS()) return;
+    updateOfflineTracker(true);
+
     time_t now = time(nullptr);
     if ((int64_t)now < EPOCH_SANITY_MIN) return;
+
+    if (nvsMutex && xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(100)) != pdTRUE) return;
     g_nvs.putULong64(TAMPER_NVS_KEY_LAST_WIFI_OK, (uint64_t)now);
+    if (nvsMutex) xSemaphoreGive(nvsMutex);
 }
 
 // ==========================================
 // 13. DEAD MAN'S SWITCH
 // ==========================================
-bool checkTamperWipe() {
+bool checkTamperWipe(bool hasTrustedNtpClock) {
     if (!initNVS()) {
         Serial.println("[BOMB] NVS unavailable, cannot evaluate tamper");
         return false;
@@ -801,40 +856,47 @@ bool checkTamperWipe() {
         Serial.println("[BOMB] Device previously marked stolen — remaining in stolen mode");
         return true;
     }
-    uint64_t last_ok_epoch = g_nvs.getULong64(TAMPER_NVS_KEY_LAST_WIFI_OK, 0);
-    if (last_ok_epoch == 0) return false;
 
-    time_t now = time(nullptr);
-    if (now < (time_t)(2024 - 1900) * 365 * 24 * 3600) {
-        if (g_state.last_epoch > 0) now = g_state.last_epoch + REBOOT_OVERHEAD_S;
-        else {
-            Serial.println("[BOMB] No valid clock, cannot evaluate tamper");
-            return false;
+    uint64_t offline_counter_secs = getCurrentOfflineSecs();
+    uint64_t last_ok_epoch        = g_nvs.getULong64(TAMPER_NVS_KEY_LAST_WIFI_OK, 0);
+    uint64_t wall_offline_secs    = 0;
+
+    if (last_ok_epoch >= (uint64_t)EPOCH_SANITY_MIN) {
+        time_t now = time(nullptr);
+        if (!hasTrustedNtpClock && (int64_t)now < EPOCH_SANITY_MIN) {
+            if (g_state.last_epoch >= (time_t)EPOCH_SANITY_MIN) {
+                now = g_state.last_epoch + REBOOT_OVERHEAD_S;
+            }
+        }
+        if ((int64_t)now >= EPOCH_SANITY_MIN && (uint64_t)now > last_ok_epoch) {
+            wall_offline_secs = (uint64_t)now - last_ok_epoch;
         }
     }
 
-    if ((uint64_t)now <= last_ok_epoch) return false;
-    uint64_t offline_secs = (uint64_t)now - last_ok_epoch;
+    uint64_t effective_offline_secs = std::max(offline_counter_secs, wall_offline_secs);
 
     esp_reset_reason_t reason = esp_reset_reason();
     bool clean_power_cycle = (reason == ESP_RST_POWERON || reason == ESP_RST_DEEPSLEEP);
 
-    Serial.printf("[BOMB] Tamper check: offline=%llus threshold=%lus "
-                  "boot_reason=%d clean=%s\n",
-                  (unsigned long long)offline_secs,
+    Serial.printf("[BOMB] Tamper check: counter=%llus wall=%llus effective=%llus "
+                  "threshold=%lus boot_reason=%d clean=%s\n",
+                  (unsigned long long)offline_counter_secs,
+                  (unsigned long long)wall_offline_secs,
+                  (unsigned long long)effective_offline_secs,
                   (unsigned long)OFFLINE_WIPE_THRESHOLD_S,
                   (int)reason, clean_power_cycle ? "yes" : "no");
 
-    if (offline_secs <= OFFLINE_WIPE_THRESHOLD_S) return false;
+    if (effective_offline_secs <= OFFLINE_WIPE_THRESHOLD_S) return false;
     if (!clean_power_cycle) {
-        Serial.println("[BOMB] Offline exceeded but boot was not clean "
+        Serial.println("[BOMB] Offline threshold exceeded but boot was not a clean "
                        "power cycle. Not wiping.");
         return false;
     }
 
     Serial.println("[BOMB] *** TAMPER RESPONSE TRIGGERED ***");
     Serial.printf("[BOMB] Offline for %llu seconds (%.1f days)\n",
-                  (unsigned long long)offline_secs, offline_secs / 86400.0);
+                  (unsigned long long)effective_offline_secs,
+                  effective_offline_secs / 86400.0);
 
     if (DRY_RUN_WIPE) {
         Serial.println("[BOMB] DRY_RUN_WIPE=1 — would have wiped credentials "
@@ -842,12 +904,22 @@ bool checkTamperWipe() {
         return false;
     }
 
-    g_nvs.remove(TAMPER_NVS_KEY_SSID1);
-    g_nvs.remove(TAMPER_NVS_KEY_PASS1);
-    g_nvs.remove(TAMPER_NVS_KEY_SSID2);
-    g_nvs.remove(TAMPER_NVS_KEY_PASS2);
-    g_nvs.remove(TAMPER_NVS_KEY_LAST_WIFI_OK);
-    g_nvs.putBool(TAMPER_NVS_KEY_TAMPERED, true);
+    if (nvsMutex && xSemaphoreTake(nvsMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        g_nvs.remove(TAMPER_NVS_KEY_SSID1);
+        g_nvs.remove(TAMPER_NVS_KEY_PASS1);
+        g_nvs.remove(TAMPER_NVS_KEY_SSID2);
+        g_nvs.remove(TAMPER_NVS_KEY_PASS2);
+        g_nvs.remove(TAMPER_NVS_KEY_LAST_WIFI_OK);
+        g_nvs.putBool(TAMPER_NVS_KEY_TAMPERED, true);
+        xSemaphoreGive(nvsMutex);
+    } else {
+        g_nvs.remove(TAMPER_NVS_KEY_SSID1);
+        g_nvs.remove(TAMPER_NVS_KEY_PASS1);
+        g_nvs.remove(TAMPER_NVS_KEY_SSID2);
+        g_nvs.remove(TAMPER_NVS_KEY_PASS2);
+        g_nvs.remove(TAMPER_NVS_KEY_LAST_WIFI_OK);
+        g_nvs.putBool(TAMPER_NVS_KEY_TAMPERED, true);
+    }
     Serial.println("[BOMB] Wi-Fi credentials erased. Tampered flag set.");
     return true;
 }
@@ -893,14 +965,22 @@ void triggerNtpSync(bool waitBriefly) {
                 g_state.sync_epoch = time(nullptr);
                 g_state.reboots_since_sync = 0;
                 lastNtpRefreshMs = millis();
-                recordWiFiSuccess();
-                writeTimeState("ntp_synced");
-                if (!g_tamperEvaluated) {
-                    g_tamperEvaluated = true;
-                    if (checkTamperWipe()) {
+
+                // Evaluate tamper BEFORE resetting offline counters on NTP sync
+                if (!g_tamperNtpEvaluated) {
+                    g_tamperNtpEvaluated = true;
+                    if (checkTamperWipe(true)) {
                         enterStolenMode();
+                        WiFi.disconnect(true);
+                        WiFi.mode(WIFI_OFF);
+                        g_wifiOnline = false;
+                        return;
                     }
                 }
+
+                recordWiFiSuccess();
+                g_pendingStateSave = true;
+
                 char timeStr[32];
                 strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S %Z", &timeinfo);
                 Serial.printf("[NTP] Synced! Local time: %s\n", timeStr);
@@ -912,22 +992,30 @@ void triggerNtpSync(bool waitBriefly) {
 }
 
 void markNtpSuccessFromBackground() {
-    if (!ntpSynced) {
-        struct tm timeinfo;
-        if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 5) && timeinfo.tm_year > (2024 - 1900)) {
+        if (!ntpSynced) {
             ntpSynced = true;
             ntpSuccessSinceBoot = true;
             g_state.sync_epoch = time(nullptr);
             g_state.reboots_since_sync = 0;
             lastNtpRefreshMs = millis();
-            recordWiFiSuccess();
-            writeTimeState("ntp_background_sync");
-            if (!g_tamperEvaluated) {
-                g_tamperEvaluated = true;
-                if (checkTamperWipe()) {
+
+            if (!g_tamperNtpEvaluated) {
+                g_tamperNtpEvaluated = true;
+                if (checkTamperWipe(true)) {
                     enterStolenMode();
+                    WiFi.disconnect(true);
+                    WiFi.mode(WIFI_OFF);
+                    g_wifiOnline = false;
+                    return;
                 }
             }
+
+            recordWiFiSuccess();
+            g_pendingStateSave = true;
             Serial.printf("[NTP] Background sync detected, epoch=%lld\n",
                           (long long)g_state.sync_epoch);
         }
@@ -1133,6 +1221,7 @@ void handleHttpStatus() {
 
     uint64_t lastWifiOk = g_nvsReady
         ? g_nvs.getULong64(TAMPER_NVS_KEY_LAST_WIFI_OK, 0) : 0;
+    uint64_t offSecs = getCurrentOfflineSecs();
 
     char _s1[64] = {0}, _p1[128] = {0};
     char _s2[64] = {0}, _p2[128] = {0};
@@ -1140,7 +1229,7 @@ void handleHttpStatus() {
                            _s2, sizeof(_s2), _p2, sizeof(_p2));
 
     uint64_t uptimeSec = (uint64_t)(esp_timer_get_time() / 1000000ULL);
-    char json[1280];
+    char json[1360];
     snprintf(json, sizeof(json),
         "{"
         "\"board\":\"%s\",\"hostname\":\"%s\",\"ip\":\"%s\","
@@ -1151,7 +1240,7 @@ void handleHttpStatus() {
         "\"frame_counter\":%lu,\"active_clients\":%d,\"max_clients\":%d,"
         "\"sd_ready\":%s,\"sd_total_mb\":%llu,\"sd_free_mb\":%llu,"
         "\"saved_snapshots\":%lu,\"free_psram_kb\":%u,"
-        "\"last_wifi_ok_epoch\":%llu,\"offline_threshold_hours\":%lu,"
+        "\"last_wifi_ok_epoch\":%llu,\"offline_secs\":%llu,\"offline_threshold_hours\":%lu,"
         "\"stolen_mode\":%s,"
         "\"wifi_primary_ssid\":\"%s\",\"wifi_primary_password_set\":%s,"
         "\"wifi_secondary_ssid\":\"%s\",\"wifi_secondary_password_set\":%s"
@@ -1170,6 +1259,7 @@ void handleHttpStatus() {
         (unsigned long)totalSavedSnaps,
         (unsigned)(ESP.getFreePsram() / 1024),
         (unsigned long long)lastWifiOk,
+        (unsigned long long)offSecs,
         (unsigned long)(OFFLINE_WIPE_THRESHOLD_S / 3600UL),
         g_stolenMode ? "true" : "false",
         _s1, _p1[0] ? "true" : "false",
@@ -1259,11 +1349,14 @@ void handleHttpWifi() {
 
         if (httpServer.hasArg("ssid1")) {
             String s = httpServer.arg("ssid1");
+            s.trim();
             if (s.length() >= sizeof(newSsid1)) {
                 httpServer.send(400, "application/json", "{\"error\":\"ssid1 too long\"}");
                 return;
             }
             strncpy(newSsid1, s.c_str(), sizeof(newSsid1) - 1);
+            newSsid1[sizeof(newSsid1) - 1] = '\0';
+            if (newSsid1[0] == '\0') newPass1[0] = '\0';
             changed = true;
         }
         if (httpServer.hasArg("pass1")) {
@@ -1274,16 +1367,20 @@ void handleHttpWifi() {
             }
             if (p.length() > 0) {
                 strncpy(newPass1, p.c_str(), sizeof(newPass1) - 1);
+                newPass1[sizeof(newPass1) - 1] = '\0';
                 changed = true;
             }
         }
         if (httpServer.hasArg("ssid2")) {
             String s = httpServer.arg("ssid2");
+            s.trim();
             if (s.length() >= sizeof(newSsid2)) {
                 httpServer.send(400, "application/json", "{\"error\":\"ssid2 too long\"}");
                 return;
             }
             strncpy(newSsid2, s.c_str(), sizeof(newSsid2) - 1);
+            newSsid2[sizeof(newSsid2) - 1] = '\0';
+            if (newSsid2[0] == '\0') newPass2[0] = '\0';
             changed = true;
         }
         if (httpServer.hasArg("pass2")) {
@@ -1294,6 +1391,7 @@ void handleHttpWifi() {
             }
             if (p.length() > 0) {
                 strncpy(newPass2, p.c_str(), sizeof(newPass2) - 1);
+                newPass2[sizeof(newPass2) - 1] = '\0';
                 changed = true;
             }
         }
@@ -1608,9 +1706,6 @@ bool tryRemountSD() {
 // ==========================================
 // 17. CAMERA INIT
 // ==========================================
-
-// Apply persisted hmirror/vflip to the sensor. Safe to call on any
-// board with a sensor; no-ops if the sensor is null.
 static void applyPersistedOrientation() {
     if (!g_nvsReady) return;
     sensor_t* s = esp_camera_sensor_get();
@@ -1677,11 +1772,9 @@ bool isValidJpeg(const uint8_t* buf, size_t len) {
     return true;
 }
 
-
 // ==========================================
 // 17a. ESP32 CAPTURE-PROVENANCE
 // ==========================================
-
 static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
                                     char* out_hex, size_t out_hex_cap) {
     if (!buf || len == 0 || !out_hex || out_hex_cap < 65) return false;
@@ -1703,7 +1796,6 @@ static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
     }
     mbedtls_sha256_free(&ctx);
 
-    // NB: cannot name this `HEX` — Print.h defines HEX as 16.
     static const char* HEX_CHARS = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out_hex[i * 2]     = HEX_CHARS[(digest[i] >> 4) & 0x0F];
@@ -1807,7 +1899,6 @@ static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
     memcpy(out + pos, xml, (size_t)n);   pos += (size_t)n;
     return (int)pos;
 }
-
 
 // ==========================================
 // 18. FREERTOS TASKS
@@ -2065,34 +2156,24 @@ void sdWriterTask(void* pvParameters) {
 
         unsigned long nowMs = millis();
         bool stateOverdue = (nowMs - lastStateWriteMs >= STATE_FORCE_STALE_MS);
-        bool periodicDue = (nowMs - lastPeriodicStateMs >= PERIODIC_STATE_SAVE_MS);
+        bool periodicDue = (nowMs - lastPeriodicStateMs >= PERIODIC_STATE_SAVE_MS) || g_pendingStateSave;
 
         if (sdReady && !sdEjected && stateOverdue) {
-            if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-                bool ok = false;
-                if (sdReady && !sdEjected) {
-                    ok = writeTimeState("periodic_forced");
-                }
-                xSemaphoreGive(sdMutex);
-                if (ok) {
-                    lastStateWriteMs = millis();
-                    lastPeriodicStateMs = lastStateWriteMs;
-                    Serial.println("[STATE] Forced stale save completed");
-                }
+            persistOfflineSecsToNVS();
+            if (writeTimeState("periodic_forced")) {
+                lastStateWriteMs = millis();
+                lastPeriodicStateMs = lastStateWriteMs;
+                g_pendingStateSave = false;
+                Serial.println("[STATE] Forced stale save completed");
             }
         } else if (!sdSnapPending && sdReady && !sdEjected &&
                    periodicDue &&
-                   (nowMs - lastStateWriteMs >= STATE_MIN_INTERVAL_MS)) {
-            if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-                if (!sdSnapPending && sdReady && !sdEjected) {
-                    xSemaphoreGive(sdMutex);
-                    if (writeTimeState("periodic")) {
-                        lastStateWriteMs = millis();
-                        lastPeriodicStateMs = lastStateWriteMs;
-                    }
-                } else {
-                    xSemaphoreGive(sdMutex);
-                }
+                   (g_pendingStateSave || (nowMs - lastStateWriteMs >= STATE_MIN_INTERVAL_MS))) {
+            persistOfflineSecsToNVS();
+            if (writeTimeState(g_pendingStateSave ? "ntp_sync" : "periodic")) {
+                lastStateWriteMs = millis();
+                lastPeriodicStateMs = lastStateWriteMs;
+                g_pendingStateSave = false;
             }
         }
 
@@ -2186,9 +2267,6 @@ void audioStreamTask(void* pvParameters) {
                     if (hSent == strlen(AUDIO_HTTP_HEADER) && wSent == sizeof(WAV_HEADER)) {
                         Serial.printf("[AUDIO] Client %d connected (%d/%d active)\n",
                                       i, countAudioClients(), AUDIO_MAX_CLIENTS);
-                        // Disable modem sleep while any audio client is
-                        // listening. DTIM buffering adds 100-300ms jitter,
-                        // which makes 32ms PCM chunks stutter badly.
                         WiFi.setSleep(false);
                         placed = true;
                     } else {
@@ -2203,7 +2281,6 @@ void audioStreamTask(void* pvParameters) {
             }
         }
 
-        // Restore modem sleep when the last audio client leaves.
         static int s_prevActiveCount = 0;
         int activeCount = 0;
         for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
@@ -2221,12 +2298,6 @@ void audioStreamTask(void* pvParameters) {
         }
         s_prevActiveCount = activeCount;
 
-        // ==========================================================
-        // Always drain I2S and compute RMS, independent of client
-        // count. The noise-trigger feature must fire even when
-        // nobody is listening to the audio stream — that is its
-        // entire purpose (catch loud events when unwatched).
-        // ==========================================================
         size_t bytesRead = I2S.readBytes((char*)pcmBuf, AUDIO_CHUNK_BYTES);
         if (bytesRead == 0) {
             vTaskDelay(pdMS_TO_TICKS(1));
@@ -2298,8 +2369,6 @@ void audioStreamTask(void* pvParameters) {
             }
         }
 
-        // Fan out to audio clients only if any are connected and
-        // the station is online. The I2S read above is unconditional.
         if (activeCount > 0 && WiFi.status() == WL_CONNECTED) {
             for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
                 if (audioClients[i] && audioClients[i].connected()) {
@@ -2346,13 +2415,18 @@ void setup() {
     frameMutex = xSemaphoreCreateMutex();
     sdMutex    = xSemaphoreCreateMutex();
     stateMutex = xSemaphoreCreateMutex();
-    if (!frameMutex || !sdMutex || !stateMutex) {
+    nvsMutex   = xSemaphoreCreateMutex();
+    if (!frameMutex || !sdMutex || !stateMutex || !nvsMutex) {
         Serial.println("[FATAL] Mutex create failed");
         ESP.restart();
     }
 
-    // --- NVS ---
+    // --- NVS + restore persisted offline counter ---
     initNVS();
+    if (g_nvsReady) {
+        g_persistedOfflineSecs = g_nvs.getULong64(TAMPER_NVS_KEY_OFFLINE_SECS, 0);
+    }
+    g_lastOfflineTickMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
 
     // --- SD mount ---
     sdReady = initSD();
@@ -2413,22 +2487,13 @@ void setup() {
     }
 
     // ==========================================
-    // TAMPER CHECK — before any network activity
+    // OFFLINE TAMPER CHECK — before any network activity
+    // Evaluates persisted offline counter and SD-seeded/last_epoch clock.
+    // Re-evaluated once NTP syncs if Wi-Fi connects later.
     // ==========================================
-    bool clockTrustworthy = ntpSuccessSinceBoot;
-    if (!clockTrustworthy) {
-        if (g_state.last_epoch > 0) {
-            Serial.println("[BOMB] Clock is SD-seeded estimate; deferring tamper check until NTP sync");
-        } else {
-            Serial.println("[BOMB] No clock at all; deferring tamper check until NTP sync");
-        }
-    }
-    if (clockTrustworthy) {
-        if (checkTamperWipe()) {
-            enterStolenMode();
-            Serial.println("[STOLEN] Camera + SD timelapse will continue");
-        }
-        g_tamperEvaluated = true;
+    if (checkTamperWipe(false)) {
+        enterStolenMode();
+        Serial.println("[STOLEN] Camera + SD timelapse will continue");
     }
 
     logBootReason();
@@ -2465,23 +2530,18 @@ void setup() {
             ssid2, sizeof(ssid2), pass2, sizeof(pass2));
 
         if (!haveProfiles) {
-
             bool seededAlready =
                 g_nvsReady &&
                 g_nvs.getBool(TAMPER_NVS_KEY_FACTORY_SEEDED, false);
 
-            if (!seededAlready &&
-                FACTORY_SSID1[0] != '\0') {
-
+            if (!seededAlready && FACTORY_SSID1[0] != '\0') {
                 Serial.println("[WIFI] First boot detected, seeding factory credentials into NVS");
-
                 saveStoredWiFiProfiles(
                     FACTORY_SSID1,
                     FACTORY_PASS1,
                     FACTORY_SSID2,
                     FACTORY_PASS2
                 );
-
                 g_nvs.putBool(TAMPER_NVS_KEY_FACTORY_SEEDED, true);
 
                 haveProfiles = loadStoredWiFiProfiles(
@@ -2495,7 +2555,6 @@ void setup() {
             if (!haveProfiles) {
                 Serial.println("[WIFI] No stored profiles available");
             }
-
         } else {
             Serial.printf("[WIFI] NVS profiles: primary=\"%s\" secondary=\"%s\"\n",
                           ssid1[0] ? ssid1 : "(none)",
@@ -2544,42 +2603,49 @@ void setup() {
 
         if (connected) {
             g_wifiOnline = true;
+            updateOfflineTracker(true);
             String ipStr = WiFi.localIP().toString();
             Serial.printf("[WIFI] Connected! IP: %s | HTTP: http://%s/ | Stream: http://%s:%d/\n",
                           ipStr.c_str(), ipStr.c_str(), ipStr.c_str(), STREAM_PORT);
             triggerNtpSync(true);
         } else {
             g_wifiOnline = false;
+            updateOfflineTracker(false);
             WiFi.disconnect(true);
             WiFi.mode(WIFI_OFF);
             Serial.println("[WIFI] All profiles failed. Offline mode: Wi-Fi radio off.");
         }
 
-        if (sdReady) writeTimeState("power_on");
+        if (!g_stolenMode) {
+            if (sdReady) writeTimeState("power_on");
 
-        httpServer.on("/",           HTTP_GET,  handleHttpRoot);
-        httpServer.on("/jpg",        HTTP_GET,  handleHttpJpg);
-        httpServer.on("/trigger",    HTTP_GET,  handleHttpTrigger);
-        httpServer.on("/status",     HTTP_GET,  handleHttpStatus);
-        httpServer.on("/reboots",    HTTP_GET,  handleHttpReboots);
-        httpServer.on("/eject",      HTTP_GET,  handleHttpEject);
-        httpServer.on("/remount",    HTTP_GET,  handleHttpRemount);
-        httpServer.on("/wifi",       HTTP_GET,  handleHttpWifi);
-        httpServer.on("/wifi",       HTTP_POST, handleHttpWifi);
-        httpServer.on("/orientation",HTTP_GET,  handleHttpOrientation);
-        httpServer.on("/orientation",HTTP_POST, handleHttpOrientation);
-        httpServer.begin();
-        streamServer.begin();
-        #if defined(HAS_ONBOARD_MIC)
-          if (initMic()) {
-            audioServer.begin();
-            xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0);
-          }
-        #endif
-          } else {
-            if (sdReady) writeTimeState("stolen_mode_power_on");
+            httpServer.on("/",           HTTP_GET,  handleHttpRoot);
+            httpServer.on("/jpg",        HTTP_GET,  handleHttpJpg);
+            httpServer.on("/trigger",    HTTP_GET,  handleHttpTrigger);
+            httpServer.on("/status",     HTTP_GET,  handleHttpStatus);
+            httpServer.on("/reboots",    HTTP_GET,  handleHttpReboots);
+            httpServer.on("/eject",      HTTP_GET,  handleHttpEject);
+            httpServer.on("/remount",    HTTP_GET,  handleHttpRemount);
+            httpServer.on("/wifi",       HTTP_GET,  handleHttpWifi);
+            httpServer.on("/wifi",       HTTP_POST, handleHttpWifi);
+            httpServer.on("/orientation",HTTP_GET,  handleHttpOrientation);
+            httpServer.on("/orientation",HTTP_POST, handleHttpOrientation);
+            httpServer.begin();
+            streamServer.begin();
+#if defined(HAS_ONBOARD_MIC)
+            if (initMic()) {
+                audioServer.begin();
+                xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0);
+            }
+#endif
+        } else {
+            if (sdReady) writeTimeState("stolen_mode_ntp_triggered");
             Serial.println("[STOLEN] Wi-Fi and web server disabled");
-          }
+        }
+    } else {
+        if (sdReady) writeTimeState("stolen_mode_power_on");
+        Serial.println("[STOLEN] Wi-Fi and web server disabled");
+    }
 
     // ==========================================
     // TASKS (always start — even in stolen mode)
@@ -2595,6 +2661,9 @@ void setup() {
 // ==========================================
 void loop() {
     esp_task_wdt_reset();
+
+    bool connected = (!g_stolenMode) && (WiFi.status() == WL_CONNECTED);
+    updateOfflineTracker(connected);
 
     if (!g_stolenMode) {
         httpServer.handleClient();
@@ -2620,13 +2689,14 @@ void loop() {
                 g_wifiOnline = true;
                 WiFi.setSleep(true);
                 triggerNtpSync(true);
-                if (!g_tamperEvaluated && ntpSuccessSinceBoot) {
-                    g_tamperEvaluated = true;
-                    if (checkTamperWipe()) {
-                        enterStolenMode();
-                    }
+                if (!g_stolenMode) {
+                    recordWiFiSuccess();
+                    Serial.printf("[WIFI] Reconnected: %s\n", WiFi.localIP().toString().c_str());
                 }
-                Serial.printf("[WIFI] Reconnected: %s\n", WiFi.localIP().toString().c_str());
+            } else if (ntpSynced && (millis() - lastNtpRefreshMs >= NTP_REFRESH_INTERVAL_MS)) {
+                lastNtpRefreshMs = millis();
+                recordWiFiSuccess();
+                triggerNtpSync(false);
             }
             wifiRetryActive = false;
         } else if (g_wifiOnline) {
@@ -2639,7 +2709,7 @@ void loop() {
             if (!wifiRetryActive && WiFi.status() != WL_CONNECTED) {
                 char s1[64] = {0}, p1[128] = {0}, s2[64] = {0}, p2[128] = {0};
                 loadStoredWiFiProfiles(s1, sizeof(s1), p1, sizeof(p1),
-                                      s2, sizeof(s2), p2, sizeof(p2));
+                                       s2, sizeof(s2), p2, sizeof(p2));
 
                 const char* useSsid = nullptr;
                 const char* usePass = nullptr;
@@ -2656,8 +2726,7 @@ void loop() {
 
                 if (!useSsid || !useSsid[0]) {
                     wifiRetryActive = false;
-                }
-                else {
+                } else {
                     WiFi.mode(WIFI_STA);
                     WiFi.setSleep(true);
                     WiFi.disconnect();
