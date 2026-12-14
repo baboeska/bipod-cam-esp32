@@ -146,7 +146,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 
 // Visual activity remains disabled until its detector is implemented.
 #define VISUAL_ACTIVITY_ENABLED           1
-#define VISUAL_SCAN_LOW_POWER             1
+#define VISUAL_SCAN_LOW_POWER             0
 #define VISUAL_SCAN_INTERVAL_MS           2000UL
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
 #define VISUAL_CHANGE_PIXEL_THRESHOLD     28
@@ -2703,6 +2703,10 @@ void visualActivityTask(void* pvParameters) {
                 smallWidth,
                 smallHeight
             );
+        Serial.printf(
+          "[VISUAL] changedPercent=%u\n",
+            changedPercent
+        );
 
         bool activityDetected =
             changedPercent >=
