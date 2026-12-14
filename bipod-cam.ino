@@ -56,8 +56,8 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-#define BOARD_AI_THINKER
-//#define BOARD_XIAO_ESP32S3_SENSE
+//#define BOARD_AI_THINKER
+#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
@@ -145,15 +145,55 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
 
 // Visual activity remains disabled until its detector is implemented.
-#define VISUAL_ACTIVITY_ENABLED         0
-#define VISUAL_SCAN_LOW_POWER           1
-
-#define VISUAL_SCAN_INTERVAL_MS          2000UL
+#define VISUAL_ACTIVITY_ENABLED          0
+#define VISUAL_SCAN_LOW_POWER             1
+#define VISUAL_SCAN_INTERVAL_MS           2000UL
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
+#define VISUAL_CHANGE_PIXEL_THRESHOLD     28
+#define VISUAL_CHANGE_PERCENT_THRESHOLD   8
+#define VISUAL_CHANGE_COOLDOWN_MS         180000UL
+#define VISUAL_MAX_EVENTS_PER_DAY         12
 
-#define VISUAL_CHANGE_PIXEL_THRESHOLD    28
-#define VISUAL_CHANGE_PERCENT_THRESHOLD  8
-#define VISUAL_CHANGE_COOLDOWN_MS        180000UL
+// ==========================================
+// VISUAL ACTIVITY DETECTION
+// ==========================================
+
+#ifndef VISUAL_CONFIRM_SCANS
+#define VISUAL_CONFIRM_SCANS             2
+#endif
+
+// Maximum JPEG size copied for visual analysis.
+// Oversized frames are skipped safely.
+#ifndef VISUAL_MAX_JPEG_BYTES
+#define VISUAL_MAX_JPEG_BYTES            (512UL * 1024UL)
+#endif
+
+// Maximum combined analysis-buffer allocation:
+// RGB565 + two grayscale buffers.
+#ifndef VISUAL_MAX_ANALYSIS_BYTES
+#define VISUAL_MAX_ANALYSIS_BYTES        (256UL * 1024UL)
+#endif
+
+// Rolling event accounting window.
+#ifndef VISUAL_DAILY_WINDOW_MS
+#define VISUAL_DAILY_WINDOW_MS           86400000UL
+#endif
+
+// Local illumination compensation grid.
+#ifndef VISUAL_GRID_COLUMNS
+#define VISUAL_GRID_COLUMNS              8
+#endif
+
+#ifndef VISUAL_GRID_ROWS
+#define VISUAL_GRID_ROWS                 8
+#endif
+
+// Gradual baseline adaptation when no activity is detected.
+// Higher values adapt more slowly.
+#ifndef VISUAL_BASELINE_DIVISOR
+#define VISUAL_BASELINE_DIVISOR          16
+#endif
+
 
 
 // ==========================================
@@ -1975,6 +2015,733 @@ static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
     return (int)pos;
 }
 
+
+// ==========================================
+// VISUAL ACTIVITY DETECTOR
+// ==========================================
+
+#if VISUAL_ACTIVITY_ENABLED
+
+#if VISUAL_MAX_EVENTS_PER_DAY < 1
+#error "VISUAL_MAX_EVENTS_PER_DAY must be at least 1"
+#endif
+
+#if VISUAL_GRID_COLUMNS < 1 || VISUAL_GRID_ROWS < 1
+#error "Visual compensation grid dimensions must be positive"
+#endif
+
+static uint8_t* visualJpegBuf = nullptr;
+static size_t visualJpegCap = 0;
+
+static uint8_t* visualRgbBuf = nullptr;
+static uint8_t* visualGrayCurrent = nullptr;
+static uint8_t* visualGrayBaseline = nullptr;
+
+static size_t visualPixelCount = 0;
+static uint16_t visualWidth = 0;
+static uint16_t visualHeight = 0;
+
+static bool visualBaselineReady = false;
+static uint32_t visualLastFrameCounter = 0;
+static uint8_t visualConfirmCount = 0;
+
+static bool visualHasTriggered = false;
+static uint32_t visualLastTriggerMs = 0;
+
+static uint32_t visualEventTimes[VISUAL_MAX_EVENTS_PER_DAY] = {};
+static uint8_t visualEventHead = 0;
+static uint8_t visualEventCount = 0;
+
+
+// ------------------------------------------
+// JPEG HEADER DIMENSION READER
+// ------------------------------------------
+
+static bool visualGetJpegDimensions(
+    const uint8_t* data,
+    size_t length,
+    uint16_t& width,
+    uint16_t& height
+) {
+    if (!data || length < 4) return false;
+
+    if (data[0] != 0xFF || data[1] != 0xD8) {
+        return false;
+    }
+
+    size_t pos = 2;
+
+    while (pos + 1 < length) {
+
+        // Find the next JPEG marker.
+        if (data[pos] != 0xFF) {
+            pos++;
+            continue;
+        }
+
+        while (pos < length && data[pos] == 0xFF) {
+            pos++;
+        }
+
+        if (pos >= length) return false;
+
+        uint8_t marker = data[pos++];
+
+        // Standalone markers have no length field.
+        if (marker == 0xD8 ||
+            marker == 0x01 ||
+            (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+
+        // End of image or start of compressed scan.
+        if (marker == 0xD9 || marker == 0xDA) {
+            return false;
+        }
+
+        if (pos + 2 > length) return false;
+
+        uint16_t segmentLength =
+            ((uint16_t)data[pos] << 8) |
+            data[pos + 1];
+
+        if (segmentLength < 2 ||
+            segmentLength > length - pos) {
+            return false;
+        }
+
+        // JPEG Start Of Frame markers.
+        bool isSof =
+            marker == 0xC0 || marker == 0xC1 ||
+            marker == 0xC2 || marker == 0xC3 ||
+            marker == 0xC5 || marker == 0xC6 ||
+            marker == 0xC7 ||
+            marker == 0xC9 || marker == 0xCA ||
+            marker == 0xCB ||
+            marker == 0xCD || marker == 0xCE ||
+            marker == 0xCF;
+
+        if (isSof) {
+
+            if (segmentLength < 7) return false;
+
+            height =
+                ((uint16_t)data[pos + 3] << 8) |
+                data[pos + 4];
+
+            width =
+                ((uint16_t)data[pos + 5] << 8) |
+                data[pos + 6];
+
+            return width > 0 && height > 0;
+        }
+
+        pos += segmentLength;
+    }
+
+    return false;
+}
+
+
+// ------------------------------------------
+// ANALYSIS BUFFER MANAGEMENT
+// ------------------------------------------
+
+static bool visualEnsureAnalysisBuffers(
+    uint16_t width,
+    uint16_t height
+) {
+    // Decoder output is 1/8 scale.
+    size_t smallWidth = width / 8;
+    size_t smallHeight = height / 8;
+
+    if (smallWidth == 0 || smallHeight == 0) {
+        return false;
+    }
+
+    if (smallWidth > SIZE_MAX / smallHeight) {
+        return false;
+    }
+
+    size_t pixels = smallWidth * smallHeight;
+
+    // Two grayscale images and one RGB565 image.
+    if (pixels > VISUAL_MAX_ANALYSIS_BYTES / 4) {
+        Serial.printf(
+            "[VISUAL] Frame too large for analysis: %u x %u\n",
+            width, height
+        );
+        return false;
+    }
+
+    if (pixels == visualPixelCount &&
+        visualRgbBuf &&
+        visualGrayCurrent &&
+        visualGrayBaseline) {
+        return true;
+    }
+
+    size_t rgbBytes = pixels * 2;
+
+    uint8_t* newRgb = (uint8_t*)heap_caps_malloc(
+        rgbBytes,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+
+    uint8_t* newCurrent = (uint8_t*)heap_caps_malloc(
+        pixels,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+
+    uint8_t* newBaseline = (uint8_t*)heap_caps_malloc(
+        pixels,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+
+    if (!newRgb || !newCurrent || !newBaseline) {
+
+        if (newRgb) heap_caps_free(newRgb);
+        if (newCurrent) heap_caps_free(newCurrent);
+        if (newBaseline) heap_caps_free(newBaseline);
+
+        Serial.println("[VISUAL] PSRAM analysis allocation failed");
+        return false;
+    }
+
+    if (visualRgbBuf) heap_caps_free(visualRgbBuf);
+    if (visualGrayCurrent) heap_caps_free(visualGrayCurrent);
+    if (visualGrayBaseline) heap_caps_free(visualGrayBaseline);
+
+    visualRgbBuf = newRgb;
+    visualGrayCurrent = newCurrent;
+    visualGrayBaseline = newBaseline;
+
+    visualPixelCount = pixels;
+    visualWidth = width;
+    visualHeight = height;
+
+    visualBaselineReady = false;
+    visualConfirmCount = 0;
+
+    Serial.printf(
+        "[VISUAL] Analysis resolution: %u x %u -> %u x %u\n",
+        width,
+        height,
+        (unsigned)smallWidth,
+        (unsigned)smallHeight
+    );
+
+    return true;
+}
+
+
+// ------------------------------------------
+// RGB565 TO GRAYSCALE
+// ------------------------------------------
+
+static void visualConvertToGrayscale(
+    const uint8_t* rgb565,
+    uint8_t* grayscale,
+    size_t pixels
+) {
+    const uint16_t* src = (const uint16_t*)rgb565;
+
+    for (size_t i = 0; i < pixels; i++) {
+
+        uint16_t pixel = src[i];
+
+        uint8_t r5 = (pixel >> 11) & 0x1F;
+        uint8_t g6 = (pixel >> 5) & 0x3F;
+        uint8_t b5 = pixel & 0x1F;
+
+        uint8_t r = (r5 * 255) / 31;
+        uint8_t g = (g6 * 255) / 63;
+        uint8_t b = (b5 * 255) / 31;
+
+        grayscale[i] =
+            (uint8_t)((77UL * r + 150UL * g + 29UL * b) >> 8);
+    }
+}
+
+
+// ------------------------------------------
+// LOCAL ILLUMINATION COMPENSATION
+// ------------------------------------------
+
+static uint8_t visualCalculateChangePercent(
+    const uint8_t* current,
+    const uint8_t* baseline,
+    size_t width,
+    size_t height
+) {
+    if (!current || !baseline || !width || !height) {
+        return 0;
+    }
+
+    size_t changedPixels = 0;
+
+    // Divide the image into local regions.
+    // Each region has its own average brightness adjustment.
+    for (size_t gy = 0; gy < VISUAL_GRID_ROWS; gy++) {
+
+        size_t y0 = (gy * height) / VISUAL_GRID_ROWS;
+        size_t y1 = ((gy + 1) * height) / VISUAL_GRID_ROWS;
+
+        if (y1 <= y0) continue;
+
+        for (size_t gx = 0; gx < VISUAL_GRID_COLUMNS; gx++) {
+
+            size_t x0 = (gx * width) / VISUAL_GRID_COLUMNS;
+            size_t x1 = ((gx + 1) * width) / VISUAL_GRID_COLUMNS;
+
+            if (x1 <= x0) continue;
+
+            int32_t differenceSum = 0;
+            size_t regionPixels = 0;
+
+            // Estimate the local illumination shift.
+            for (size_t y = y0; y < y1; y++) {
+                for (size_t x = x0; x < x1; x++) {
+
+                    size_t index = y * width + x;
+
+                    differenceSum +=
+                        (int32_t)current[index] -
+                        (int32_t)baseline[index];
+
+                    regionPixels++;
+                }
+            }
+
+            if (!regionPixels) continue;
+
+            int32_t localBrightnessShift =
+                differenceSum / (int32_t)regionPixels;
+
+            // Count changes remaining after compensation.
+            for (size_t y = y0; y < y1; y++) {
+                for (size_t x = x0; x < x1; x++) {
+
+                    size_t index = y * width + x;
+
+                    int32_t difference =
+                        (int32_t)current[index] -
+                        (int32_t)baseline[index];
+
+                    int32_t residual =
+                        difference - localBrightnessShift;
+
+                    if (abs(residual) >=
+                        VISUAL_CHANGE_PIXEL_THRESHOLD) {
+                        changedPixels++;
+                    }
+                }
+            }
+        }
+    }
+
+    size_t totalPixels = width * height;
+
+    if (!totalPixels) return 0;
+
+    return (uint8_t)(
+        (changedPixels * 100UL) / totalPixels
+    );
+}
+
+
+// ------------------------------------------
+// BASELINE ADAPTATION
+// ------------------------------------------
+
+static void visualUpdateBaseline(
+    const uint8_t* current,
+    uint8_t* baseline,
+    size_t pixels
+) {
+    if (!current || !baseline) return;
+
+    for (size_t i = 0; i < pixels; i++) {
+
+        int16_t oldValue = baseline[i];
+        int16_t newValue = current[i];
+
+        baseline[i] = (uint8_t)(
+            oldValue +
+            ((newValue - oldValue) / VISUAL_BASELINE_DIVISOR)
+        );
+    }
+}
+
+
+// ------------------------------------------
+// ROLLING EVENT LIMIT
+// ------------------------------------------
+
+static uint8_t visualCountRecentEvents(uint32_t nowMs) {
+
+    uint8_t recent = 0;
+
+    for (uint8_t i = 0; i < visualEventCount; i++) {
+
+        uint8_t index =
+            (visualEventHead + VISUAL_MAX_EVENTS_PER_DAY -
+             visualEventCount + i) %
+            VISUAL_MAX_EVENTS_PER_DAY;
+
+        if ((uint32_t)(nowMs - visualEventTimes[index]) <
+            VISUAL_DAILY_WINDOW_MS) {
+            recent++;
+        }
+    }
+
+    return recent;
+}
+
+
+static void visualRecordEvent(uint32_t nowMs) {
+
+    visualEventTimes[visualEventHead] = nowMs;
+
+    visualEventHead =
+        (visualEventHead + 1) % VISUAL_MAX_EVENTS_PER_DAY;
+
+    if (visualEventCount < VISUAL_MAX_EVENTS_PER_DAY) {
+        visualEventCount++;
+    }
+}
+
+
+// ------------------------------------------
+// SNAPSHOT QUEUE
+// ------------------------------------------
+
+static bool visualQueueSnapshot(
+    const uint8_t* jpeg,
+    size_t jpegLength
+) {
+    if (!jpeg || !jpegLength) return false;
+
+    if (!sdReady || sdEjected || !sdMutex) {
+        return false;
+    }
+
+    // Do not wait behind a potentially lengthy SD write.
+    if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return false;
+    }
+
+    bool queued = false;
+
+    if (sdReady &&
+        !sdEjected &&
+        !sdSnapPending) {
+
+        if (jpegLength <= SIZE_MAX) {
+
+            if (sdSnapCap < jpegLength || !sdSnapBuf) {
+
+                uint8_t* newBuffer = nullptr;
+
+                if (sdSnapBuf) {
+                    newBuffer = (uint8_t*)heap_caps_realloc(
+                        sdSnapBuf,
+                        jpegLength,
+                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                    );
+                } else {
+                    newBuffer = (uint8_t*)heap_caps_malloc(
+                        jpegLength,
+                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                    );
+                }
+
+                if (newBuffer) {
+                    sdSnapBuf = newBuffer;
+                    sdSnapCap = jpegLength;
+                }
+            }
+
+            if (sdSnapBuf && sdSnapCap >= jpegLength) {
+
+                memcpy(sdSnapBuf, jpeg, jpegLength);
+
+                sdSnapLen = jpegLength;
+
+                // Set pending only after the complete copy.
+                sdSnapPending = true;
+
+                queued = true;
+            }
+        }
+    }
+
+    xSemaphoreGive(sdMutex);
+
+    if (queued) {
+        Serial.printf(
+            "[VISUAL] Snapshot queued: %u bytes\n",
+            (unsigned)jpegLength
+        );
+    }
+
+    return queued;
+}
+
+
+// ------------------------------------------
+// VISUAL ACTIVITY TASK
+// ------------------------------------------
+
+void visualActivityTask(void* pvParameters) {
+
+    (void)pvParameters;
+
+    Serial.println("[VISUAL] Activity detector started");
+
+    // Allocate one reusable JPEG copy buffer.
+    visualJpegCap = VISUAL_MAX_JPEG_BYTES;
+
+    visualJpegBuf = (uint8_t*)heap_caps_malloc(
+        visualJpegCap,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+
+    if (!visualJpegBuf) {
+        Serial.println("[VISUAL] JPEG buffer allocation failed");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    uint32_t scanIntervalMs;
+
+#if VISUAL_SCAN_LOW_POWER
+    scanIntervalMs = VISUAL_SCAN_LOW_POWER_INTERVAL_MS;
+#else
+    scanIntervalMs = VISUAL_SCAN_INTERVAL_MS;
+#endif
+
+    if (scanIntervalMs < 250) scanIntervalMs = 250;
+
+    while (true) {
+
+        vTaskDelay(pdMS_TO_TICKS(scanIntervalMs));
+
+        // ----------------------------------
+        // Copy the latest shared camera frame.
+        // ----------------------------------
+
+        if (!frameMutex ||
+            xSemaphoreTake(frameMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            continue;
+        }
+
+        size_t jpegLength = sharedJpegLen;
+        uint32_t capturedFrameCounter = frameCounter;
+
+        bool haveFrame =
+            sharedJpegBuf &&
+            jpegLength > 0 &&
+            jpegLength <= visualJpegCap &&
+            capturedFrameCounter != visualLastFrameCounter;
+
+        if (haveFrame) {
+            memcpy(visualJpegBuf, sharedJpegBuf, jpegLength);
+            visualLastFrameCounter = capturedFrameCounter;
+        }
+
+        xSemaphoreGive(frameMutex);
+
+        if (!haveFrame) {
+            continue;
+        }
+
+        // ----------------------------------
+        // Read actual JPEG dimensions.
+        // ----------------------------------
+
+        uint16_t jpegWidth = 0;
+        uint16_t jpegHeight = 0;
+
+        if (!visualGetJpegDimensions(
+                visualJpegBuf,
+                jpegLength,
+                jpegWidth,
+                jpegHeight)) {
+            Serial.println("[VISUAL] Invalid JPEG dimensions");
+            continue;
+        }
+
+        if (!visualEnsureAnalysisBuffers(
+                jpegWidth,
+                jpegHeight)) {
+            continue;
+        }
+
+        size_t smallWidth = jpegWidth / 8;
+        size_t smallHeight = jpegHeight / 8;
+        size_t pixels = smallWidth * smallHeight;
+
+        size_t rgbBytes = pixels * 2;
+
+        // ----------------------------------
+        // Decode JPEG at 1/8 scale.
+        // ----------------------------------
+
+        bool decoded = jpg2rgb565_bounded(
+            visualJpegBuf,
+            jpegLength,
+            visualRgbBuf,
+            rgbBytes,
+            JPEG_IMAGE_SCALE_1_8
+        );
+
+        if (!decoded) {
+            Serial.println("[VISUAL] JPEG decode failed");
+            continue;
+        }
+
+        visualConvertToGrayscale(
+            visualRgbBuf,
+            visualGrayCurrent,
+            pixels
+        );
+
+        // ----------------------------------
+        // First frame establishes baseline.
+        // ----------------------------------
+
+        if (!visualBaselineReady) {
+
+            memcpy(
+                visualGrayBaseline,
+                visualGrayCurrent,
+                pixels
+            );
+
+            visualBaselineReady = true;
+            visualConfirmCount = 0;
+
+            Serial.println("[VISUAL] Baseline established");
+            continue;
+        }
+
+        uint32_t nowMs = millis();
+
+        // ----------------------------------
+        // Respect cooldown and daily limit.
+        // ----------------------------------
+
+        bool coolingDown =
+            visualHasTriggered &&
+            (uint32_t)(nowMs - visualLastTriggerMs) <
+                VISUAL_CHANGE_COOLDOWN_MS;
+
+        uint8_t recentEvents =
+            visualCountRecentEvents(nowMs);
+
+        bool dailyLimitReached =
+            recentEvents >= VISUAL_MAX_EVENTS_PER_DAY;
+
+        if (coolingDown || dailyLimitReached) {
+
+            visualUpdateBaseline(
+                visualGrayCurrent,
+                visualGrayBaseline,
+                pixels
+            );
+
+            visualConfirmCount = 0;
+            continue;
+        }
+
+        // ----------------------------------
+        // Compensated visual comparison.
+        // ----------------------------------
+
+        uint8_t changedPercent =
+            visualCalculateChangePercent(
+                visualGrayCurrent,
+                visualGrayBaseline,
+                smallWidth,
+                smallHeight
+            );
+
+        bool activityDetected =
+            changedPercent >=
+                VISUAL_CHANGE_PERCENT_THRESHOLD;
+
+        if (!activityDetected) {
+
+            visualConfirmCount = 0;
+
+            // Slowly follow ordinary environmental changes.
+            visualUpdateBaseline(
+                visualGrayCurrent,
+                visualGrayBaseline,
+                pixels
+            );
+
+            continue;
+        }
+
+        if (visualConfirmCount < 255) {
+            visualConfirmCount++;
+        }
+
+        Serial.printf(
+            "[VISUAL] Change %u%% confirmation %u/%u\n",
+            changedPercent,
+            visualConfirmCount,
+            VISUAL_CONFIRM_SCANS
+        );
+
+        if (visualConfirmCount < VISUAL_CONFIRM_SCANS) {
+            continue;
+        }
+
+        // ----------------------------------
+        // Queue the exact JPEG that triggered.
+        // ----------------------------------
+
+        if (visualQueueSnapshot(
+                visualJpegBuf,
+                jpegLength)) {
+
+            visualLastTriggerMs = nowMs;
+            visualHasTriggered = true;
+
+            visualRecordEvent(nowMs);
+
+            Serial.printf(
+                "[VISUAL] EVENT accepted: %u%% change\n",
+                changedPercent
+            );
+
+            // Establish a fresh baseline after the event.
+            memcpy(
+                visualGrayBaseline,
+                visualGrayCurrent,
+                pixels
+            );
+
+            visualConfirmCount = 0;
+        } else {
+
+            // Queue unavailable: do not count an event.
+            // Keep the candidate pending for another scan.
+            Serial.println(
+                "[VISUAL] Snapshot not queued; will retry"
+            );
+        }
+    }
+}
+
+#endif // VISUAL_ACTIVITY_ENABLED
+
+
+
+
 // ==========================================
 // 18. FREERTOS TASKS
 // ==========================================
@@ -2946,19 +3713,20 @@ void setup() {
     if (xTaskCreatePinnedToCore(
             visualActivityTask,
             "VisualActivity",
-            6144,
+            8192,
             NULL,
             1,
             NULL,
             1
         ) != pdPASS) {
+
         Serial.println("[VISUAL] ERROR: Task creation failed");
-    } else {
-        Serial.println("[VISUAL] Activity monitoring task started");
     }
 
 #else
+
     Serial.println("[VISUAL] Activity monitoring disabled");
+
 #endif
 
     Serial.println("[SYS] Setup complete");
