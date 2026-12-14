@@ -274,6 +274,15 @@ static const char* STOLEN_DEVICE_WARNING =
 #define VISUAL_ACTIVITY_ENABLED         0
 #define VISUAL_SCAN_LOW_POWER           1
 
+#define VISUAL_SCAN_INTERVAL_MS          2000UL
+#define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
+
+#define VISUAL_CHANGE_PIXEL_THRESHOLD    28
+#define VISUAL_CHANGE_PERCENT_THRESHOLD  8
+#define VISUAL_CHANGE_COOLDOWN_MS        180000UL
+
+#define VISUAL_MAX_EVENTS_PER_DAY        12
+
 #if defined(HAS_ONBOARD_MIC)
 // Internal compatibility aliases used by the existing audio trigger code.
 #define NOISE_RMS_THRESHOLD          AUDIO_RMS_THRESHOLD
