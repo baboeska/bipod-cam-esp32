@@ -57,7 +57,6 @@ Just a camera that keeps collecting images.
 - VLC-compatible live view
 - Snapshot endpoint
 - Manual image trigger
-- JPEG integrity validation
 - Timelapse image capture
 - Source-tagged image naming
 
