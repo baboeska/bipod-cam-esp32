@@ -47,7 +47,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "mbedtls/sha256.h"
+#include "mbedtls/md.h"
 #include "esp_mac.h"
 
 // ==========================================
