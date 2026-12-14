@@ -127,6 +127,34 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define BIPOD_FORENSICS_ENABLED 1
 #endif
 
+// ==========================================
+// ACTIVITY CAPTURE SETTINGS
+// ==========================================
+// These limits are deliberately grouped here so users can adjust them easily.
+// Audio currently counts queued captures in a rolling 24-hour RAM window;
+// the counter is not yet calendar-day/NVS persistent.
+#define AUDIO_MAX_EVENTS_PER_DAY       12
+#define VISUAL_MAX_EVENTS_PER_DAY      12  // Reserved for optional visual activity mode
+
+// Audio RMS is calculated from one microphone buffer per measurement.
+// Samples have already been multiplied by AUDIO_GAIN before RMS is calculated.
+// 4000 is a cautious starting threshold; inspect logged RMS values to tune it.
+#define AUDIO_RMS_THRESHOLD             4000.0f
+#define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
+
+// Visual activity remains disabled until its detector is implemented.
+#define VISUAL_ACTIVITY_ENABLED         0
+#define VISUAL_SCAN_LOW_POWER           1
+
+#define VISUAL_SCAN_INTERVAL_MS          2000UL
+#define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
+
+#define VISUAL_CHANGE_PIXEL_THRESHOLD    28
+#define VISUAL_CHANGE_PERCENT_THRESHOLD  8
+#define VISUAL_CHANGE_COOLDOWN_MS        180000UL
+
+#define VISUAL_MAX_EVENTS_PER_DAY        12
+
 
 // ==========================================
 // 5. DEAD MAN'S SWITCH CONFIGURATION
@@ -255,33 +283,7 @@ static const char* STOLEN_DEVICE_WARNING =
   #include "ESP_I2S.h"
 #endif
 
-// ==========================================
-// ACTIVITY CAPTURE SETTINGS
-// ==========================================
-// These limits are deliberately grouped here so users can adjust them easily.
-// Audio currently counts queued captures in a rolling 24-hour RAM window;
-// the counter is not yet calendar-day/NVS persistent.
-#define AUDIO_MAX_EVENTS_PER_DAY       12
-#define VISUAL_MAX_EVENTS_PER_DAY      12  // Reserved for optional visual activity mode
 
-// Audio RMS is calculated from one microphone buffer per measurement.
-// Samples have already been multiplied by AUDIO_GAIN before RMS is calculated.
-// 4000 is a cautious starting threshold; inspect logged RMS values to tune it.
-#define AUDIO_RMS_THRESHOLD             4000.0f
-#define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
-
-// Visual activity remains disabled until its detector is implemented.
-#define VISUAL_ACTIVITY_ENABLED         0
-#define VISUAL_SCAN_LOW_POWER           1
-
-#define VISUAL_SCAN_INTERVAL_MS          2000UL
-#define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
-
-#define VISUAL_CHANGE_PIXEL_THRESHOLD    28
-#define VISUAL_CHANGE_PERCENT_THRESHOLD  8
-#define VISUAL_CHANGE_COOLDOWN_MS        180000UL
-
-#define VISUAL_MAX_EVENTS_PER_DAY        12
 
 #if defined(HAS_ONBOARD_MIC)
 // Internal compatibility aliases used by the existing audio trigger code.
