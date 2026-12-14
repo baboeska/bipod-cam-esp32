@@ -57,8 +57,8 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-//#define BOARD_AI_THINKER
-#define BOARD_XIAO_ESP32S3_SENSE
+#define BOARD_AI_THINKER
+//#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
@@ -99,7 +99,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define REBOOT_INTERVAL_MS      (14ULL * 24ULL * 3600ULL * 1000ULL)
 
 #ifndef CAM_FRAMESIZE
-#define CAM_FRAMESIZE           FRAMESIZE_HD
+#define CAM_FRAMESIZE           FRAMESIZE_XGA
 #endif
 #ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY        30
@@ -123,7 +123,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define AUDIO_MAX_EVENTS_PER_DAY       24
 #define VISUAL_MAX_EVENTS_PER_DAY      24
 
-#define AUDIO_RMS_THRESHOLD             4000.0f
+#define AUDIO_RMS_THRESHOLD             5000.0f
 #define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
 
 #define VISUAL_ACTIVITY_ENABLED           1
@@ -2469,7 +2469,7 @@ void sdMonitorTask(void* pvParameters) {
     }
 }
 
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
 bool initMic() {
     I2S.setPinsPdmRx(ACTIVE_BOARD.micClkPin, ACTIVE_BOARD.micDataPin);
     if (!I2S.begin(I2S_MODE_PDM_RX, AUDIO_SAMPLE_RATE,
