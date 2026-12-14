@@ -22,7 +22,7 @@
       credentials are wiped and the device enters silent
       evidence-recording mode.
     * Persistent time state + reboot history log (survives reboot via SD)
-    * On-device SHA-256 capture-provenance sidecar per snapshot
+    * On-device SHA-256 capture-provenance sidecar per snapshot - not quite working
     * Always-on noise-triggered snapshot (mic -> RMS -> SD, up to 12/day)
     * Watchdog supervision on all critical tasks
 
