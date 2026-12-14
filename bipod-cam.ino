@@ -51,6 +51,7 @@
 #include "freertos/task.h"
 #include "mbedtls/md.h"
 #include "esp_mac.h"
+#include "img_converters.h"
 
 // ==========================================
 // BOARD SELECTION — change this line
@@ -2962,53 +2963,6 @@ void setup() {
 
     Serial.println("[SYS] Setup complete");
 }
-
-
-// ==========================================
-// TASKS
-// ==========================================
-
-// Core 1: Camera capture
-xTaskCreatePinnedToCore(
-    cameraCaptureTask, "CamCapture",
-    8192, NULL, 2, NULL, 1
-);
-
-// Core 0: Streaming and SD
-xTaskCreatePinnedToCore(
-    streamPushTask, "StreamPush",
-    8192, NULL, 1, NULL, 0
-);
-
-xTaskCreatePinnedToCore(
-    sdWriterTask, "SDWriter",
-    10240, NULL, 1, NULL, 0
-);
-
-xTaskCreatePinnedToCore(
-    sdMonitorTask, "SDMonitor",
-    4096, NULL, 1, NULL, 0
-);
-
-// Core 1: Optional visual activity monitoring
-#if VISUAL_ACTIVITY_ENABLED
-if (xTaskCreatePinnedToCore(
-        visualActivityTask,
-        "VisualActivity",
-        6144,
-        NULL,
-        1,
-        NULL,
-        1
-    ) != pdPASS) {
-    Serial.println("[VISUAL] ERROR: Task creation failed");
-} else {
-    Serial.println("[VISUAL] Activity monitoring task started");
-}
-#else
-Serial.println("[VISUAL] Activity monitoring disabled");
-#endif
-
 
 
 // ==========================================
