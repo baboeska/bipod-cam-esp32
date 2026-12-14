@@ -1,5 +1,3 @@
-// BIPOD_ACTIVITY_LIMITS_AUDIO_THRESHOLD_V1
-// BIPOD_PATCHSET_FRAME_FORENSICS_STORAGE_V1
 /*
   ============================================================
   BIPOD-CAM
