@@ -1,3 +1,4 @@
+// BIPOD_PATCHSET_FRAME_FORENSICS_STORAGE_V1
 /*
   ============================================================
   BIPOD-CAM
@@ -118,6 +119,13 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define MAX_JPEG_BYTES           (512UL * 1024UL)
 #define MIN_VALID_JPEG_BYTES     512
 #define JPEG_BUFFER_CAPACITY     (512UL * 1024UL)
+
+// Optional forensic enrichment. Set to 0 to bypass hashing/XMP generation.
+// JPEG capture and storage continue when this is disabled or enrichment fails.
+#ifndef BIPOD_FORENSICS_ENABLED
+#define BIPOD_FORENSICS_ENABLED 1
+#endif
+
 
 // ==========================================
 // 5. DEAD MAN'S SWITCH CONFIGURATION
@@ -1576,6 +1584,35 @@ void enforceRingBuffer() {
 
 void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     if (!sdReady || !buf || len == 0) return;
+
+    // FORENSICS RELAY: enrich the immutable source frame before storage.
+    // Any failure is non-fatal: the original JPEG still proceeds to storage.
+    bool forensicReady = false;
+    uint8_t forensicSeg[1536];
+    size_t forensicXmlLen = 0;
+    const uint8_t* forensicXml = nullptr;
+
+#if BIPOD_FORENSICS_ENABLED
+    char snapSha256[65] = "";
+    if (compute_jpeg_sha256_hex(buf, len, snapSha256, sizeof(snapSha256))) {
+        int segLen = build_capture_xmp_segment(
+            forensicSeg, sizeof(forensicSeg), snapSha256);
+        static const char XMP_HDR[] = "http://ns.adobe.com/xap/1.0/\x00";
+        const size_t xmpHdrLen = sizeof(XMP_HDR) - 1;
+        if (segLen > 0 && (size_t)segLen > 4 + xmpHdrLen) {
+            forensicXml = forensicSeg + 4 + xmpHdrLen;
+            forensicXmlLen = (size_t)segLen - 4 - xmpHdrLen;
+            forensicReady = true;
+        } else {
+            Serial.println("[FORENSICS] XMP generation failed; bypassing enrichment");
+        }
+    } else {
+        Serial.println("[FORENSICS] SHA-256 failed; bypassing enrichment");
+    }
+#else
+    Serial.println("[FORENSICS] Disabled by BIPOD_FORENSICS_ENABLED; direct storage");
+#endif
+
     enforceRingBuffer();
 
     char folderPath[40];
@@ -1630,35 +1667,30 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
     g_sdUsedBytes += ((uint64_t)len + 65535ULL) & ~65535ULL;
     totalSavedSnaps++;
 
-    {
-        char snap_sha[65] = "";
-        if (!compute_jpeg_sha256_hex(buf, len, snap_sha, sizeof(snap_sha))) {
-            snprintf(snap_sha, sizeof(snap_sha), "unavailable");
-            Serial.println("[CAPTURE] SHA-256 computation failed");
-        }
-
-        uint8_t seg_buf[1536];
-        int seg_len = build_capture_xmp_segment(seg_buf, sizeof(seg_buf), snap_sha);
-        if (seg_len > 0) {
-            static const char XMP_HDR_S[] = "http://ns.adobe.com/xap/1.0/\x00";
-            const size_t hdr_len = sizeof(XMP_HDR_S) - 1;
-            if ((size_t)seg_len > 4 + hdr_len) {
-                const char* xml_start = (const char*)seg_buf + 4 + hdr_len;
-                const size_t xml_len = (size_t)seg_len - 4 - hdr_len;
-
-                char sidecarPath[120];
-                snprintf(sidecarPath, sizeof(sidecarPath),
-                         "%s.capture.xmp", filePath);
-
-                File sf = SD_FS.open(sidecarPath, FILE_WRITE);
-                if (sf) {
-                    sf.write((const uint8_t*)xml_start, xml_len);
-                    sf.close();
+    // STORAGE COMMIT has succeeded. Persist the optional forensic sidecar
+    // separately; its failure must not invalidate or remove the JPEG.
+    if (forensicReady && forensicXml && forensicXmlLen > 0) {
+        char sidecarPath[120];
+        int pathLen = snprintf(sidecarPath, sizeof(sidecarPath),
+                               "%s.capture.xmp", filePath);
+        if (pathLen > 0 && (size_t)pathLen < sizeof(sidecarPath)) {
+            File sf = SD_FS.open(sidecarPath, FILE_WRITE);
+            if (sf) {
+                size_t sidecarWritten = sf.write(forensicXml, forensicXmlLen);
+                sf.close();
+                if (sidecarWritten == forensicXmlLen) {
+                    Serial.printf("[FORENSICS] SIDECAR_COMMITTED %s\n", sidecarPath);
+                } else {
+                    Serial.printf("[FORENSICS] SIDECAR_FAILED short write %s\n", sidecarPath);
                 }
+            } else {
+                Serial.printf("[FORENSICS] SIDECAR_FAILED open %s\n", sidecarPath);
             }
         } else {
-            Serial.println("[CAPTURE] XMP segment build failed (buffer too small?)");
+            Serial.println("[FORENSICS] SIDECAR_FAILED invalid path");
         }
+    } else {
+        Serial.println("[FORENSICS] BYPASSED; JPEG storage continues without sidecar");
     }
 
     if (!g_stolenMode) {
@@ -1741,7 +1773,7 @@ bool initCamera() {
     config.xclk_freq_hz = 17000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.jpeg_quality = CAM_JPEG_QUALITY;
-    config.fb_count     = 2;
+    config.fb_count     = 1; // Safer PSRAM/framebuffer pressure profile
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
@@ -1910,10 +1942,18 @@ void cameraCaptureTask(void* pvParameters) {
     while (true) {
         camera_fb_t* fb = esp_camera_fb_get();
         if (fb && !isValidJpeg(fb->buf, fb->len)) {
-            Serial.printf("[CAM] Invalid JPEG discarded (%u bytes)\n", (unsigned)fb->len);
+            consecutiveCameraFailures++;
+            Serial.printf("[CAM] Invalid JPEG discarded (%u bytes), consecutive failures=%lu\n",
+                          (unsigned)fb->len, (unsigned long)consecutiveCameraFailures);
             esp_camera_fb_return(fb);
+            if (consecutiveCameraFailures > 120) {
+                Serial.println("[CAM] Repeated invalid JPEGs; restarting camera firmware");
+                persistBeforeReboot("camera_invalid_jpeg_stalled");
+                delay(200);
+                ESP.restart();
+            }
             esp_task_wdt_reset();
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
         if (!fb) {
@@ -1953,7 +1993,7 @@ void cameraCaptureTask(void* pvParameters) {
                                                               MALLOC_CAP_SPIRAM);
                     if (nb) { sdSnapBuf = nb; sdSnapCap = fb->len + 2048; }
                 }
-                if (sdSnapBuf && fb->len <= sdSnapCap && !sdSnapPending) {
+                if (sdSnapBuf && fb->len <= sdSnapCap && !sdSnapPending && !sdEjected) {
                     memcpy(sdSnapBuf, fb->buf, fb->len);
                     sdSnapLen = fb->len;
                     sdSnapPending = true;
@@ -2136,9 +2176,9 @@ void sdWriterTask(void* pvParameters) {
     while (true) {
         esp_task_wdt_reset();
 
-        if (sdSnapPending && !sdEjected) {
+        if (sdSnapPending) { // Drain queued work even after eject has been requested
             if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
-                if (sdSnapPending && sdSnapBuf && sdSnapLen > 0 && sdReady && !sdEjected) {
+                if (sdSnapPending && sdSnapBuf && sdSnapLen > 0 && sdReady) {
                     writeSnapshotToSD(sdSnapBuf, sdSnapLen);
                     if (!sdReady) {
 #if defined(BOARD_AI_THINKER)
@@ -2335,26 +2375,33 @@ void audioStreamTask(void* pvParameters) {
             !sdEjected && sdReady && !sdSnapPending) {
 
             bool queued = false;
-            if (frameMutex && xSemaphoreTake(frameMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            // Lock order is frameMutex -> sdMutex. The SD writer never takes
+            // frameMutex, so it cannot form a reverse-order deadlock.
+            if (frameMutex &&
+                xSemaphoreTake(frameMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 size_t jpegLen = sharedJpegLen;
                 if (sharedJpegBuf && jpegLen > 0 && jpegLen <= MAX_JPEG_BYTES &&
-                    isValidJpeg(sharedJpegBuf, jpegLen)) {
-                    size_t needed = jpegLen + 2048;
-                    if (sdSnapCap < needed) {
-                        uint8_t* grown = (uint8_t*)heap_caps_realloc(
-                            sdSnapBuf, needed,
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                        if (grown) {
-                            sdSnapBuf = grown;
-                            sdSnapCap = needed;
+                    isValidJpeg(sharedJpegBuf, jpegLen) &&
+                    xSemaphoreTake(sdMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    if (!sdSnapPending && sdReady && !sdEjected) {
+                        size_t needed = jpegLen + 2048;
+                        if (sdSnapCap < needed) {
+                            uint8_t* grown = (uint8_t*)heap_caps_realloc(
+                                sdSnapBuf, needed,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                            if (grown) {
+                                sdSnapBuf = grown;
+                                sdSnapCap = needed;
+                            }
+                        }
+                        if (sdSnapBuf && sdSnapCap >= jpegLen) {
+                            memcpy(sdSnapBuf, sharedJpegBuf, jpegLen);
+                            sdSnapLen = jpegLen;
+                            sdSnapPending = true;
+                            queued = true;
                         }
                     }
-                    if (sdSnapBuf && sdSnapCap >= jpegLen) {
-                        memcpy(sdSnapBuf, sharedJpegBuf, jpegLen);
-                        sdSnapLen = jpegLen;
-                        sdSnapPending = true;
-                        queued = true;
-                    }
+                    xSemaphoreGive(sdMutex);
                 }
                 xSemaphoreGive(frameMutex);
             }
