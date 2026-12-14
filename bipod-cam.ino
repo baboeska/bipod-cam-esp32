@@ -57,8 +57,8 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-#define BOARD_AI_THINKER
-//#define BOARD_XIAO_ESP32S3_SENSE
+//#define BOARD_AI_THINKER
+#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
@@ -123,7 +123,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define AUDIO_MAX_EVENTS_PER_DAY       24
 #define VISUAL_MAX_EVENTS_PER_DAY      24
 
-#define AUDIO_RMS_THRESHOLD             5000.0f
+#define AUDIO_RMS_THRESHOLD             4500.0f
 #define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
 
 #define VISUAL_ACTIVITY_ENABLED           1
@@ -271,7 +271,7 @@ struct BoardProfile {
   };
 #endif
 
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
   #include "ESP_I2S.h"
   #define AUDIO_PORT             82
   #define AUDIO_MAX_CLIENTS      MAX_CLIENTS
@@ -300,7 +300,7 @@ struct BoardProfile {
 #define STATE_FORCE_STALE_MS       (5UL * 60UL * 1000UL)
 #define EPOCH_SANITY_MIN           1735689600LL
 
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
 volatile float g_lastAudioRms = 0.0f;
 volatile uint32_t g_noiseTriggerCount = 0;
 static unsigned long s_lastNoiseTriggerMs = 0;
@@ -383,7 +383,6 @@ uint32_t totalSavedSnaps = 0;
 uint64_t scheduledRebootMs = REBOOT_INTERVAL_MS;
 unsigned long lastTimelapseQueueMs = 0;
 unsigned long lastWifiCheckMs = 0;
-unsigned long lastNtpRetryMs = 0;
 unsigned long lastNtpRefreshMs = 0;
 
 char lastUsedFolder[40] = "";
@@ -398,7 +397,7 @@ static const char* FRAME_HEADER =
   "Content-Type: image/jpeg\r\n"
   "Content-Length: %u\r\n\r\n";
 
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
 I2SClass I2S;
 WiFiServer audioServer(AUDIO_PORT);
 WiFiClient audioClients[AUDIO_MAX_CLIENTS];
@@ -1039,7 +1038,7 @@ static void stopAllStreamClients() {
             activeClients[i].stop();
         }
     }
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
     for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
         if (audioClients[i]) {
             audioClients[i].stop();
@@ -1055,7 +1054,7 @@ static void setNetworkServicesActive(bool active) {
         if (!s_netServicesStarted) {
             httpServer.begin();
             streamServer.begin();
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
             audioServer.begin();
 #endif
             s_netServicesStarted = true;
@@ -1064,7 +1063,7 @@ static void setNetworkServicesActive(bool active) {
     } else {
         stopAllStreamClients();
         if (s_netServicesStarted) {
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
             audioServer.stop();
 #endif
             streamServer.stop();
@@ -1105,6 +1104,17 @@ void triggerNtpSync(bool waitBriefly) {
     if (WiFi.status() != WL_CONNECTED) return;
     Serial.printf("[NTP] Requesting time from %s / %s...\n", NTP_PRIMARY, NTP_SECONDARY);
     configTzTime(TZ_INFO, NTP_PRIMARY, NTP_SECONDARY);
+
+    // Periodic refresh: configTzTime() is a no-op on an already-configured
+    // SNTP client, so without a restart the servers are never re-contacted
+    // and any clock drift goes uncorrected.
+    if (!waitBriefly && ntpSynced) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+        esp_sntp_restart();
+#else
+        sntp_restart();
+#endif
+    }
 
     if (waitBriefly) {
         struct tm timeinfo;
@@ -2779,7 +2789,11 @@ void setup() {
 
         if (!haveProfiles) {
             bool seededAlready = g_nvsReady && g_nvs.getBool(TAMPER_NVS_KEY_FACTORY_SEEDED, false);
-            if (!seededAlready && FACTORY_SSID1[0] != '\0') {
+            // NB: if FACTORY_SSID1 is ever set to real credentials, this seeding
+    // path must also check !g_nvs.getBool(TAMPER_NVS_KEY_TAMPERED, false)
+    // -- otherwise a device wiped by the tamper response would re-seed
+    // its credentials on next boot, defeating the wipe.
+    if (!seededAlready && FACTORY_SSID1[0] != '\0') {
                 Serial.println("[WIFI] First boot detected, seeding factory credentials into NVS");
                 saveStoredWiFiProfiles(FACTORY_SSID1, FACTORY_PASS1, FACTORY_SSID2, FACTORY_PASS2);
                 g_nvs.putBool(TAMPER_NVS_KEY_FACTORY_SEEDED, true);
@@ -2898,6 +2912,16 @@ void loop() {
 
     bool connected = (!g_stolenMode) && (WiFi.status() == WL_CONNECTED);
     updateOfflineTracker(connected);
+
+    // Persist the offline counter to NVS every 60s, independent of SD
+    // state. Previously this was only written from sdWriterTask, which
+    // is gated on sdReady -- so a device with no SD card lost its offline
+    // count on every hard power-off.
+    static unsigned long lastOfflineNvsPersistMs = 0;
+    if (millis() - lastOfflineNvsPersistMs >= 60000UL) {
+        lastOfflineNvsPersistMs = millis();
+        persistOfflineSecsToNVS();
+    }
 
     if (!g_stolenMode && g_wifiOnline && WiFi.status() == WL_CONNECTED) {
         setNetworkServicesActive(true);
