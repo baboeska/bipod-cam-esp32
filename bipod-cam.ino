@@ -1,3 +1,5 @@
+// BIPOD_ACTIVITY_LIMITS_AUDIO_THRESHOLD_V1
+// BIPOD_PATCHSET_FRAME_FORENSICS_STORAGE_V1
 /*
   ============================================================
   BIPOD-CAM
@@ -119,8 +121,8 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 // ==========================================
 // ACTIVITY CAPTURE SETTINGS
 // ==========================================
-#define AUDIO_MAX_EVENTS_PER_DAY       12
-#define VISUAL_MAX_EVENTS_PER_DAY      12
+#define AUDIO_MAX_EVENTS_PER_DAY       24
+#define VISUAL_MAX_EVENTS_PER_DAY      24
 
 #define AUDIO_RMS_THRESHOLD             3000.0f
 #define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
@@ -131,7 +133,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
 #define VISUAL_CHANGE_PIXEL_THRESHOLD     15
 #define VISUAL_CHANGE_PERCENT_THRESHOLD   7
-#define VISUAL_CHANGE_COOLDOWN_MS         180000UL
+#define VISUAL_CHANGE_COOLDOWN_MS         60000UL
 
 // ==========================================
 // VISUAL ACTIVITY DETECTION
@@ -186,14 +188,19 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 static const char* STOLEN_DEVICE_WARNING =
     "\n"
     "================================================================\n"
-    "  THIS DEVICE HAS BEEN MARKED AS STOLEN.\n"
-    "  Wi-Fi credentials have been erased as a tamper response.\n"
-    "  The device is recording to SD. Please report to Police.\n"
+    "  THIS DEVICE REQUIRES MANUFACTURER RESET.\n"
+    "  "
     "================================================================\n";
 
 // ==========================================
 // 6. BOARD HARDWARE DEFINITIONS & PROFILE
 // ==========================================
+#if defined(BOARD_AI_THINKER)
+  #define BOARD_HAS_MICROPHONE 0
+#elif defined(BOARD_XIAO_ESP32S3_SENSE)
+  #define BOARD_HAS_MICROPHONE 1
+#endif
+
 #if !defined(BOARD_AI_THINKER) && !defined(BOARD_XIAO_ESP32S3_SENSE)
   #error "Define BOARD_AI_THINKER or BOARD_XIAO_ESP32S3_SENSE at top of file"
 #endif
@@ -265,7 +272,7 @@ struct BoardProfile {
   };
 #endif
 
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
   #include "ESP_I2S.h"
   #define AUDIO_PORT             82
   #define AUDIO_MAX_CLIENTS      MAX_CLIENTS
@@ -277,6 +284,7 @@ struct BoardProfile {
   #define NOISE_MAX_DAILY_TRIGGERS     AUDIO_MAX_EVENTS_PER_DAY
   #define NOISE_DAILY_WINDOW_MS        86400000UL
 #endif
+
 
 // ==========================================
 // 7. PERSISTENT TIME STATE & REBOOT LOG
@@ -293,7 +301,7 @@ struct BoardProfile {
 #define STATE_FORCE_STALE_MS       (5UL * 60UL * 1000UL)
 #define EPOCH_SANITY_MIN           1735689600LL
 
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
 volatile float g_lastAudioRms = 0.0f;
 volatile uint32_t g_noiseTriggerCount = 0;
 static unsigned long s_lastNoiseTriggerMs = 0;
@@ -391,7 +399,7 @@ static const char* FRAME_HEADER =
   "Content-Type: image/jpeg\r\n"
   "Content-Length: %u\r\n\r\n";
 
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
 I2SClass I2S;
 WiFiServer audioServer(AUDIO_PORT);
 WiFiClient audioClients[AUDIO_MAX_CLIENTS];
@@ -1032,7 +1040,7 @@ static void stopAllStreamClients() {
             activeClients[i].stop();
         }
     }
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
     for (int i = 0; i < AUDIO_MAX_CLIENTS; i++) {
         if (audioClients[i]) {
             audioClients[i].stop();
@@ -1048,7 +1056,7 @@ static void setNetworkServicesActive(bool active) {
         if (!s_netServicesStarted) {
             httpServer.begin();
             streamServer.begin();
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
             audioServer.begin();
 #endif
             s_netServicesStarted = true;
@@ -1057,7 +1065,7 @@ static void setNetworkServicesActive(bool active) {
     } else {
         stopAllStreamClients();
         if (s_netServicesStarted) {
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
             audioServer.stop();
 #endif
             streamServer.stop();
@@ -2527,7 +2535,7 @@ void sdMonitorTask(void* pvParameters) {
     }
 }
 
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
 bool initMic() {
     I2S.setPinsPdmRx(ACTIVE_BOARD.micClkPin, ACTIVE_BOARD.micDataPin);
     if (!I2S.begin(I2S_MODE_PDM_RX, AUDIO_SAMPLE_RATE,
@@ -2901,7 +2909,7 @@ void setup() {
 
             setNetworkServicesActive(g_wifiOnline && WiFi.status() == WL_CONNECTED);
 
-#if ACTIVE_BOARD.hasMic
+#ifdef BOARD_HAS_MICROPHONE
             if (initMic()) {
                 if (xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0) != pdPASS) {
                     Serial.println("[AUDIO] ERROR: Task creation failed");
