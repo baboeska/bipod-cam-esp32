@@ -3,7 +3,7 @@
 /*
   ============================================================
   BIPOD-CAM
-  ESP32 Camera Timelapse Firmware with Tamper Response
+  ESP32 Camera Streaming and Timelapse Firmware with Tamper Response
   ============================================================
 
   Boards:
@@ -13,6 +13,7 @@
   Features:
     * Multi-client MJPEG streaming (up to 6 clients)
     * Timelapse to SD card at fixed interval
+    * Snapshot on loud noise or sufficient image change %.
     * Hot-swap SD support (safe eject via web)
     * Wi-Fi credentials editable via web
     * Camera orientation (hmirror/vflip) editable via web, persisted to NVS
@@ -153,8 +154,12 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define VISUAL_CHANGE_PERCENT_THRESHOLD  8
 #define VISUAL_CHANGE_COOLDOWN_MS        180000UL
 
-#define VISUAL_MAX_EVENTS_PER_DAY        12
 
+// ==========================================
+// 5a. ESP32 CAPTURE-PROVENANCE XMP
+// ==========================================
+#define CAPTURE_XMP_NS_URI       "https://github.com/baboeska/bipod-ov/ns/capture/1.0/"
+#define CAPTURE_FIRMWARE_VERSION "4.25-capture"
 
 // ==========================================
 // 5. DEAD MAN'S SWITCH CONFIGURATION
@@ -259,11 +264,7 @@ static const char* STOLEN_DEVICE_WARNING =
   #define AUDIO_GAIN         3
 #endif
 
-// ==========================================
-// 5a. ESP32 CAPTURE-PROVENANCE XMP
-// ==========================================
-#define CAPTURE_XMP_NS_URI       "https://github.com/baboeska/bipod-ov/ns/capture/1.0/"
-#define CAPTURE_FIRMWARE_VERSION "4.25-capture"
+
 
 // ==========================================
 // 7. PERSISTENT TIME STATE & REBOOT LOG
@@ -2496,7 +2497,10 @@ void setup() {
 #else
     esp_err_t wdtErr = esp_task_wdt_init(WDT_TIMEOUT_S, true);
 #endif
-    if (wdtErr != ESP_OK) Serial.printf("[SYS] WDT init: 0x%x\n", wdtErr);
+
+    if (wdtErr != ESP_OK) {
+        Serial.printf("[SYS] WDT init: 0x%x\n", wdtErr);
+    }
     esp_task_wdt_add(NULL);
 
     // --- Mutexes ---
@@ -2504,51 +2508,78 @@ void setup() {
     sdMutex    = xSemaphoreCreateMutex();
     stateMutex = xSemaphoreCreateMutex();
     nvsMutex   = xSemaphoreCreateMutex();
+
     if (!frameMutex || !sdMutex || !stateMutex || !nvsMutex) {
         Serial.println("[FATAL] Mutex create failed");
         ESP.restart();
+        return;
     }
 
     // --- NVS + restore persisted offline counter ---
     initNVS();
+
     if (g_nvsReady) {
-        g_persistedOfflineSecs = g_nvs.getULong64(TAMPER_NVS_KEY_OFFLINE_SECS, 0);
+        g_persistedOfflineSecs =
+            g_nvs.getULong64(TAMPER_NVS_KEY_OFFLINE_SECS, 0);
     }
-    g_lastOfflineTickMs = (uint64_t)(esp_timer_get_time() / 1000ULL);
+
+    g_lastOfflineTickMs =
+        (uint64_t)(esp_timer_get_time() / 1000ULL);
 
     // --- SD mount ---
     sdReady = initSD();
 
     // --- Time state from SD ---
     char prevSelfReason[24] = "";
+
     if (sdReady) {
         bool had_state = readTimeState();
-        strncpy(prevSelfReason, g_state.last_boot_reason, sizeof(prevSelfReason) - 1);
+
+        strncpy(
+            prevSelfReason,
+            g_state.last_boot_reason,
+            sizeof(prevSelfReason) - 1
+        );
         prevSelfReason[sizeof(prevSelfReason) - 1] = '\0';
 
-        Serial.printf("[STATE] prev: last_epoch=%lld sync_epoch=%lld "
-                      "total_boots=%lu prev_boot=%s\n",
-                      (long long)g_state.last_epoch,
-                      (long long)g_state.sync_epoch,
-                      (unsigned long)g_state.total_boots,
-                      g_state.last_boot_reason);
+        Serial.printf(
+            "[STATE] prev: last_epoch=%lld sync_epoch=%lld "
+            "total_boots=%lu prev_boot=%s\n",
+            (long long)g_state.last_epoch,
+            (long long)g_state.sync_epoch,
+            (unsigned long)g_state.total_boots,
+            g_state.last_boot_reason
+        );
+
         if (had_state) {
             g_state.reboots_since_sync++;
             g_state.total_boots++;
+
             if (g_state.last_epoch > 0) {
-                time_t estimate = g_state.last_epoch + REBOOT_OVERHEAD_S;
-                struct timeval tv = { .tv_sec = estimate, .tv_usec = 0 };
+                time_t estimate =
+                    g_state.last_epoch + REBOOT_OVERHEAD_S;
+
+                struct timeval tv = {
+                    .tv_sec = estimate,
+                    .tv_usec = 0
+                };
+
                 settimeofday(&tv, nullptr);
-                Serial.printf("[STATE] seeded clock: ~%lld\n", (long long)estimate);
+
+                Serial.printf(
+                    "[STATE] seeded clock: ~%lld\n",
+                    (long long)estimate
+                );
             }
         } else {
             g_state.total_boots = 1;
         }
     }
 
-    // Monotonic boot counter persisted in NVS.
+    // --- Monotonic boot counter persisted in NVS ---
     {
         uint32_t ctr = 0;
+
         if (g_nvsReady) {
             ctr = g_nvs.getUInt(TAMPER_NVS_KEY_BOOT_CTR, 0);
             ctr = (ctr + 1) % 100000;
@@ -2556,28 +2587,42 @@ void setup() {
         } else {
             ctr = esp_random() % 100000;
         }
+
         bootFolderId = ctr;
-        Serial.printf("[SYS] Boot folder id: %05lu\n", (unsigned long)bootFolderId);
+
+        Serial.printf(
+            "[SYS] Boot folder id: %05lu\n",
+            (unsigned long)bootFolderId
+        );
     }
 
-    uint64_t jitterMs = (uint64_t)(esp_random() % 3600ULL) * 1000ULL;
-    scheduledRebootMs = (uint64_t)millis() + REBOOT_INTERVAL_MS + jitterMs;
+    uint64_t jitterMs =
+        (uint64_t)(esp_random() % 3600ULL) * 1000ULL;
+
+    scheduledRebootMs =
+        (uint64_t)millis() + REBOOT_INTERVAL_MS + jitterMs;
 
     // --- Camera init (always, even in stolen mode) ---
-    Serial.printf("\n[MEM] PSRAM detected: %s\n", psramFound() ? "YES" : "NO");
-    Serial.printf("[MEM] PSRAM free: %u KB\n", (unsigned)(ESP.getFreePsram() / 1024));
+    Serial.printf(
+        "\n[MEM] PSRAM detected: %s\n",
+        psramFound() ? "YES" : "NO"
+    );
+
+    Serial.printf(
+        "[MEM] PSRAM free: %u KB\n",
+        (unsigned)(ESP.getFreePsram() / 1024)
+    );
 
     if (!initCamera()) {
         Serial.println("[ERR] Camera init failed -> reboot in 10s");
         persistBeforeReboot("camera_init_failed");
         delay(10000);
         ESP.restart();
+        return;
     }
 
     // ==========================================
-    // OFFLINE TAMPER CHECK — before any network activity
-    // Evaluates persisted offline counter and SD-seeded/last_epoch clock.
-    // Re-evaluated once NTP syncs if Wi-Fi connects later.
+    // OFFLINE TAMPER CHECK
     // ==========================================
     if (checkTamperWipe(false)) {
         enterStolenMode();
@@ -2585,8 +2630,12 @@ void setup() {
     }
 
     logBootReason();
+
     if (sdReady) {
-        appendRebootLog(resetReasonString(esp_reset_reason()), prevSelfReason);
+        appendRebootLog(
+            resetReasonString(esp_reset_reason()),
+            prevSelfReason
+        );
     }
 
     // ==========================================
@@ -2597,25 +2646,49 @@ void setup() {
         WiFi.setSleep(true);
 
         char hostBuf[32];
+
         if (strlen(DEVICE_HOSTNAME) > 0) {
-            snprintf(hostBuf, sizeof(hostBuf), "%s", DEVICE_HOSTNAME);
+            snprintf(
+                hostBuf,
+                sizeof(hostBuf),
+                "%s",
+                DEVICE_HOSTNAME
+            );
         } else {
             uint64_t mac = ESP.getEfuseMac();
-            snprintf(hostBuf, sizeof(hostBuf), "esp32cam-%04X", (uint16_t)(mac >> 32));
+
+            snprintf(
+                hostBuf,
+                sizeof(hostBuf),
+                "esp32cam-%04X",
+                (uint16_t)(mac >> 32)
+            );
         }
+
         WiFi.setHostname(hostBuf);
+
         Serial.printf("[SYS] Hostname: %s\n", hostBuf);
 
 #if USE_STATIC_IP
-        if (!WiFi.config(STATIC_IP, STATIC_GATEWAY, STATIC_SUBNET, STATIC_DNS1))
+        if (!WiFi.config(
+                STATIC_IP,
+                STATIC_GATEWAY,
+                STATIC_SUBNET,
+                STATIC_DNS1
+            )) {
             Serial.println("[WIFI] Static IP config failed");
+        }
 #endif
 
         char ssid1[64] = {0}, pass1[128] = {0};
         char ssid2[64] = {0}, pass2[128] = {0};
+
         bool haveProfiles = loadStoredWiFiProfiles(
-            ssid1, sizeof(ssid1), pass1, sizeof(pass1),
-            ssid2, sizeof(ssid2), pass2, sizeof(pass2));
+            ssid1, sizeof(ssid1),
+            pass1, sizeof(pass1),
+            ssid2, sizeof(ssid2),
+            pass2, sizeof(pass2)
+        );
 
         if (!haveProfiles) {
             bool seededAlready =
@@ -2623,14 +2696,22 @@ void setup() {
                 g_nvs.getBool(TAMPER_NVS_KEY_FACTORY_SEEDED, false);
 
             if (!seededAlready && FACTORY_SSID1[0] != '\0') {
-                Serial.println("[WIFI] First boot detected, seeding factory credentials into NVS");
+                Serial.println(
+                    "[WIFI] First boot detected, "
+                    "seeding factory credentials into NVS"
+                );
+
                 saveStoredWiFiProfiles(
                     FACTORY_SSID1,
                     FACTORY_PASS1,
                     FACTORY_SSID2,
                     FACTORY_PASS2
                 );
-                g_nvs.putBool(TAMPER_NVS_KEY_FACTORY_SEEDED, true);
+
+                g_nvs.putBool(
+                    TAMPER_NVS_KEY_FACTORY_SEEDED,
+                    true
+                );
 
                 haveProfiles = loadStoredWiFiProfiles(
                     ssid1, sizeof(ssid1),
@@ -2644,14 +2725,18 @@ void setup() {
                 Serial.println("[WIFI] No stored profiles available");
             }
         } else {
-            Serial.printf("[WIFI] NVS profiles: primary=\"%s\" secondary=\"%s\"\n",
-                          ssid1[0] ? ssid1 : "(none)",
-                          ssid2[0] ? ssid2 : "(none)");
+            Serial.printf(
+                "[WIFI] NVS profiles: primary=\"%s\" secondary=\"%s\"\n",
+                ssid1[0] ? ssid1 : "(none)",
+                ssid2[0] ? ssid2 : "(none)"
+            );
         }
 
 #if FORCE_WPA3_PMF
         WiFi.setMinSecurity(WIFI_AUTH_WPA3_PSK);
+
         wifi_config_t wifi_cfg = {};
+
         if (esp_wifi_get_config(WIFI_IF_STA, &wifi_cfg) == ESP_OK) {
             wifi_cfg.sta.pmf_cfg.capable = true;
             wifi_cfg.sta.pmf_cfg.required = true;
@@ -2660,29 +2745,51 @@ void setup() {
 #endif
 
         bool connected = false;
+
         if (ssid1[0]) {
-            Serial.printf("[WIFI] Trying primary \"%s\"...\n", ssid1);
+            Serial.printf(
+                "[WIFI] Trying primary \"%s\"...\n",
+                ssid1
+            );
+
             WiFi.begin(ssid1, pass1);
+
             unsigned long start = millis();
-            while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+
+            while (
+                WiFi.status() != WL_CONNECTED &&
+                millis() - start < 10000
+            ) {
                 esp_task_wdt_reset();
                 delay(250);
             }
+
             if (WiFi.status() == WL_CONNECTED) {
                 connected = true;
                 Serial.println("[WIFI] Primary connected");
             }
         }
+
         if (!connected && ssid2[0]) {
-            Serial.printf("[WIFI] Trying secondary \"%s\"...\n", ssid2);
+            Serial.printf(
+                "[WIFI] Trying secondary \"%s\"...\n",
+                ssid2
+            );
+
             WiFi.disconnect(true);
             delay(100);
             WiFi.begin(ssid2, pass2);
+
             unsigned long start = millis();
-            while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
+
+            while (
+                WiFi.status() != WL_CONNECTED &&
+                millis() - start < 10000
+            ) {
                 esp_task_wdt_reset();
                 delay(250);
             }
+
             if (WiFi.status() == WL_CONNECTED) {
                 connected = true;
                 Serial.println("[WIFI] Secondary connected");
@@ -2692,57 +2799,217 @@ void setup() {
         if (connected) {
             g_wifiOnline = true;
             updateOfflineTracker(true);
+
             String ipStr = WiFi.localIP().toString();
-            Serial.printf("[WIFI] Connected! IP: %s | HTTP: http://%s/ | Stream: http://%s:%d/\n",
-                          ipStr.c_str(), ipStr.c_str(), ipStr.c_str(), STREAM_PORT);
+
+            Serial.printf(
+                "[WIFI] Connected! IP: %s | HTTP: http://%s/ | "
+                "Stream: http://%s:%d/\n",
+                ipStr.c_str(),
+                ipStr.c_str(),
+                ipStr.c_str(),
+                STREAM_PORT
+            );
+
             triggerNtpSync(true);
         } else {
             g_wifiOnline = false;
             updateOfflineTracker(false);
+
             WiFi.disconnect(true);
             WiFi.mode(WIFI_OFF);
-            Serial.println("[WIFI] All profiles failed. Offline mode: Wi-Fi radio off.");
+
+            Serial.println(
+                "[WIFI] All profiles failed. "
+                "Offline mode: Wi-Fi radio off."
+            );
         }
 
         if (!g_stolenMode) {
-            if (sdReady) writeTimeState("power_on");
+            if (sdReady) {
+                writeTimeState("power_on");
+            }
 
-            httpServer.on("/",           HTTP_GET,  handleHttpRoot);
-            httpServer.on("/jpg",        HTTP_GET,  handleHttpJpg);
-            httpServer.on("/trigger",    HTTP_GET,  handleHttpTrigger);
-            httpServer.on("/status",     HTTP_GET,  handleHttpStatus);
-            httpServer.on("/reboots",    HTTP_GET,  handleHttpReboots);
-            httpServer.on("/eject",      HTTP_GET,  handleHttpEject);
-            httpServer.on("/remount",    HTTP_GET,  handleHttpRemount);
-            httpServer.on("/wifi",       HTTP_GET,  handleHttpWifi);
-            httpServer.on("/wifi",       HTTP_POST, handleHttpWifi);
-            httpServer.on("/orientation",HTTP_GET,  handleHttpOrientation);
-            httpServer.on("/orientation",HTTP_POST, handleHttpOrientation);
+            httpServer.on("/",            HTTP_GET,  handleHttpRoot);
+            httpServer.on("/jpg",         HTTP_GET,  handleHttpJpg);
+            httpServer.on("/trigger",     HTTP_GET,  handleHttpTrigger);
+            httpServer.on("/status",      HTTP_GET,  handleHttpStatus);
+            httpServer.on("/reboots",     HTTP_GET,  handleHttpReboots);
+            httpServer.on("/eject",       HTTP_GET,  handleHttpEject);
+            httpServer.on("/remount",     HTTP_GET,  handleHttpRemount);
+            httpServer.on("/wifi",        HTTP_GET,  handleHttpWifi);
+            httpServer.on("/wifi",        HTTP_POST, handleHttpWifi);
+            httpServer.on("/orientation", HTTP_GET,  handleHttpOrientation);
+            httpServer.on("/orientation", HTTP_POST, handleHttpOrientation);
+
             httpServer.begin();
             streamServer.begin();
+
 #if defined(HAS_ONBOARD_MIC)
             if (initMic()) {
                 audioServer.begin();
-                xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0);
+
+                if (xTaskCreatePinnedToCore(
+                        audioStreamTask,
+                        "AudioStream",
+                        4096,
+                        NULL,
+                        2,
+                        NULL,
+                        0
+                    ) != pdPASS) {
+                    Serial.println("[AUDIO] ERROR: Task creation failed");
+                }
             }
 #endif
         } else {
-            if (sdReady) writeTimeState("stolen_mode_ntp_triggered");
+            if (sdReady) {
+                writeTimeState("stolen_mode_ntp_triggered");
+            }
+
             Serial.println("[STOLEN] Wi-Fi and web server disabled");
         }
     } else {
-        if (sdReady) writeTimeState("stolen_mode_power_on");
+        if (sdReady) {
+            writeTimeState("stolen_mode_power_on");
+        }
+
         Serial.println("[STOLEN] Wi-Fi and web server disabled");
     }
 
     // ==========================================
-    // TASKS (always start — even in stolen mode)
+    // BACKGROUND TASKS
     // ==========================================
-    xTaskCreatePinnedToCore(cameraCaptureTask, "CamCapture", 8192,  NULL, 2, NULL, 1);
-    xTaskCreatePinnedToCore(streamPushTask,    "StreamPush", 8192,  NULL, 1, NULL, 0);
-    xTaskCreatePinnedToCore(sdWriterTask,      "SDWriter",   10240, NULL, 1, NULL, 0);
-    xTaskCreatePinnedToCore(sdMonitorTask,     "SDMonitor",  4096,  NULL, 1, NULL, 0);
+
+    // Camera capture producer (Core 1)
+    if (xTaskCreatePinnedToCore(
+            cameraCaptureTask,
+            "CamCapture",
+            8192,
+            NULL,
+            2,
+            NULL,
+            1
+        ) != pdPASS) {
+        Serial.println("[FATAL] Camera task creation failed");
+        ESP.restart();
+        return;
+    }
+
+    // Streaming consumer (Core 0)
+    if (xTaskCreatePinnedToCore(
+            streamPushTask,
+            "StreamPush",
+            8192,
+            NULL,
+            1,
+            NULL,
+            0
+        ) != pdPASS) {
+        Serial.println("[ERR] Stream task creation failed");
+    }
+
+    // SD snapshot writer (Core 0)
+    if (xTaskCreatePinnedToCore(
+            sdWriterTask,
+            "SDWriter",
+            10240,
+            NULL,
+            1,
+            NULL,
+            0
+        ) != pdPASS) {
+        Serial.println("[FATAL] SD writer task creation failed");
+        ESP.restart();
+        return;
+    }
+
+    // SD monitoring (Core 0)
+    if (xTaskCreatePinnedToCore(
+            sdMonitorTask,
+            "SDMonitor",
+            4096,
+            NULL,
+            1,
+            NULL,
+            0
+        ) != pdPASS) {
+        Serial.println("[ERR] SD monitor task creation failed");
+    }
+
+    // ==========================================
+    // OPTIONAL VISUAL ACTIVITY MONITORING
+    // ==========================================
+#if VISUAL_ACTIVITY_ENABLED
+
+    if (xTaskCreatePinnedToCore(
+            visualActivityTask,
+            "VisualActivity",
+            6144,
+            NULL,
+            1,
+            NULL,
+            1
+        ) != pdPASS) {
+        Serial.println("[VISUAL] ERROR: Task creation failed");
+    } else {
+        Serial.println("[VISUAL] Activity monitoring task started");
+    }
+
+#else
+    Serial.println("[VISUAL] Activity monitoring disabled");
+#endif
+
+    Serial.println("[SYS] Setup complete");
 }
+
+
+// ==========================================
+// TASKS
+// ==========================================
+
+// Core 1: Camera capture
+xTaskCreatePinnedToCore(
+    cameraCaptureTask, "CamCapture",
+    8192, NULL, 2, NULL, 1
+);
+
+// Core 0: Streaming and SD
+xTaskCreatePinnedToCore(
+    streamPushTask, "StreamPush",
+    8192, NULL, 1, NULL, 0
+);
+
+xTaskCreatePinnedToCore(
+    sdWriterTask, "SDWriter",
+    10240, NULL, 1, NULL, 0
+);
+
+xTaskCreatePinnedToCore(
+    sdMonitorTask, "SDMonitor",
+    4096, NULL, 1, NULL, 0
+);
+
+// Core 1: Optional visual activity monitoring
+#if VISUAL_ACTIVITY_ENABLED
+if (xTaskCreatePinnedToCore(
+        visualActivityTask,
+        "VisualActivity",
+        6144,
+        NULL,
+        1,
+        NULL,
+        1
+    ) != pdPASS) {
+    Serial.println("[VISUAL] ERROR: Task creation failed");
+} else {
+    Serial.println("[VISUAL] Activity monitoring task started");
+}
+#else
+Serial.println("[VISUAL] Activity monitoring disabled");
+#endif
+
+
 
 // ==========================================
 // 20. LOOP
