@@ -56,14 +56,14 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-//#define BOARD_AI_THINKER
-#define BOARD_XIAO_ESP32S3_SENSE
+#define BOARD_AI_THINKER
+//#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* FACTORY_SSID1 = "FarmWiFi";
-const char* FACTORY_PASS1 = "password1";
+const char* FACTORY_SSID1 = "ssid1";
+const char* FACTORY_PASS1 = "pass1";
 
 const char* FACTORY_SSID2 = "Starlink";
 const char* FACTORY_PASS2 = "password2";
@@ -104,7 +104,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 
 // Camera defaults
 #ifndef CAM_FRAMESIZE
-#define CAM_FRAMESIZE           FRAMESIZE_UXGA
+#define CAM_FRAMESIZE           FRAMESIZE_HD
 #endif
 #ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY        12
@@ -141,25 +141,24 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 // Audio RMS is calculated from one microphone buffer per measurement.
 // Samples have already been multiplied by AUDIO_GAIN before RMS is calculated.
 // 4000 is a cautious starting threshold; inspect logged RMS values to tune it.
-#define AUDIO_RMS_THRESHOLD             4000.0f
+#define AUDIO_RMS_THRESHOLD             3000.0f
 #define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
 
 // Visual activity remains disabled until its detector is implemented.
-#define VISUAL_ACTIVITY_ENABLED          0
+#define VISUAL_ACTIVITY_ENABLED           1
 #define VISUAL_SCAN_LOW_POWER             1
 #define VISUAL_SCAN_INTERVAL_MS           2000UL
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
 #define VISUAL_CHANGE_PIXEL_THRESHOLD     28
 #define VISUAL_CHANGE_PERCENT_THRESHOLD   8
 #define VISUAL_CHANGE_COOLDOWN_MS         180000UL
-#define VISUAL_MAX_EVENTS_PER_DAY         12
 
 // ==========================================
 // VISUAL ACTIVITY DETECTION
 // ==========================================
 
 #ifndef VISUAL_CONFIRM_SCANS
-#define VISUAL_CONFIRM_SCANS             2
+#define VISUAL_CONFIRM_SCANS             1
 #endif
 
 // Maximum JPEG size copied for visual analysis.
@@ -359,6 +358,26 @@ static volatile bool     g_pendingStateSave = false;
 // ==========================================
 // 8. GLOBALS
 // ==========================================
+
+
+enum SnapshotSource : uint8_t {
+    SNAP_SOURCE_AUDIO,
+    SNAP_SOURCE_VISUAL,
+    SNAP_SOURCE_TIMELAPSE,
+    SNAP_SOURCE_MANUAL
+};
+
+static char snapshotSourceCode(SnapshotSource source) {
+    switch (source) {
+        case SNAP_SOURCE_AUDIO:     return 'A';
+        case SNAP_SOURCE_VISUAL:    return 'V';
+        case SNAP_SOURCE_TIMELAPSE: return 'T';
+        case SNAP_SOURCE_MANUAL:    return 'M';
+        default:                    return 'T';
+    }
+}
+
+
 WebServer  httpServer(HTTP_PORT);
 WiFiServer streamServer(STREAM_PORT);
 WiFiClient activeClients[MAX_CLIENTS];
@@ -373,6 +392,8 @@ SemaphoreHandle_t sdMutex = NULL;
 uint8_t* sdSnapBuf = NULL;
 size_t   sdSnapLen = 0;
 size_t   sdSnapCap = 0;
+
+volatile SnapshotSource sdSnapSource = SNAP_SOURCE_TIMELAPSE;
 volatile bool sdSnapPending = false;
 
 volatile bool sdReady   = false;
@@ -444,6 +465,9 @@ static const char* AUDIO_HTTP_HEADER =
     "Connection: close\r\n\r\n";
 #endif
 
+
+
+
 // ==========================================
 // 9. FORWARD DECLARATIONS
 // ==========================================
@@ -465,7 +489,9 @@ void enterStolenMode();
 void refreshSdSpaceCache();
 uint64_t getCachedFreeMB();
 void enforceRingBuffer();
-void writeSnapshotToSD(const uint8_t* buf, size_t len);
+void writeSnapshotToSD(const uint8_t* buf,
+                       size_t len,
+                       SnapshotSource source);
 bool initSD();
 bool initCamera();
 bool isValidJpeg(const uint8_t* buf, size_t len);
@@ -1656,7 +1682,9 @@ void enforceRingBuffer() {
     }
 }
 
-void writeSnapshotToSD(const uint8_t* buf, size_t len) {
+void writeSnapshotToSD(const uint8_t* buf,
+                       size_t len,
+                       SnapshotSource source) {
     if (!sdReady || !buf || len == 0) return;
 
     // FORENSICS RELAY: enrich the immutable source frame before storage.
@@ -1703,8 +1731,13 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
                 return;
             }
         }
-        snprintf(filePath, sizeof(filePath), "%s/%02d-%02d-%02d_%04lu.jpg",
-                 folderPath, timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec,
+        snprintf(filePath, sizeof(filePath),
+                 "%s/%c_%02d-%02d-%02d_%04lu.jpg",
+                 folderPath,
+                 snapshotSourceCode(source),
+                 timeinfo.tm_hour,
+                 timeinfo.tm_min,
+                 timeinfo.tm_sec,
                  (unsigned long)(millis() % 10000));
     } else {
         if (!SD_FS.exists("/unsynced")) SD_FS.mkdir("/unsynced");
@@ -1717,8 +1750,11 @@ void writeSnapshotToSD(const uint8_t* buf, size_t len) {
                 return;
             }
         }
-        snprintf(filePath, sizeof(filePath), "%s/img_%06lu.jpg",
-                 folderPath, (unsigned long)snapCount++);
+        snprintf(filePath, sizeof(filePath),
+                 "%s/%c_img_%06lu.jpg",
+                 folderPath,
+                 snapshotSourceCode(source),
+                 (unsigned long)snapCount++);
     }
     strncpy(lastUsedFolder, folderPath, sizeof(lastUsedFolder) - 1);
     lastUsedFolder[sizeof(lastUsedFolder) - 1] = '\0';
@@ -2467,6 +2503,7 @@ static bool visualQueueSnapshot(
                 memcpy(sdSnapBuf, jpeg, jpegLength);
 
                 sdSnapLen = jpegLength;
+                sdSnapSource = SNAP_SOURCE_VISUAL;
 
                 // Set pending only after the complete copy.
                 sdSnapPending = true;
@@ -2806,6 +2843,7 @@ void cameraCaptureTask(void* pvParameters) {
                 if (sdSnapBuf && fb->len <= sdSnapCap && !sdSnapPending && !sdEjected) {
                     memcpy(sdSnapBuf, fb->buf, fb->len);
                     sdSnapLen = fb->len;
+                    sdSnapSource = SNAP_SOURCE_TIMELAPSE;
                     sdSnapPending = true;
                     lastTimelapseQueueMs = millis();
                 }
@@ -2989,7 +3027,7 @@ void sdWriterTask(void* pvParameters) {
         if (sdSnapPending) { // Drain queued work even after eject has been requested
             if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(5000)) == pdTRUE) {
                 if (sdSnapPending && sdSnapBuf && sdSnapLen > 0 && sdReady) {
-                    writeSnapshotToSD(sdSnapBuf, sdSnapLen);
+                    writeSnapshotToSD(sdSnapBuf, sdSnapLen, sdSnapSource);
                     if (!sdReady) {
 #if defined(BOARD_AI_THINKER)
                         SD_MMC.end();
@@ -3207,6 +3245,7 @@ void audioStreamTask(void* pvParameters) {
                         if (sdSnapBuf && sdSnapCap >= jpegLen) {
                             memcpy(sdSnapBuf, sharedJpegBuf, jpegLen);
                             sdSnapLen = jpegLen;
+                            sdSnapSource = SNAP_SOURCE_AUDIO;
                             sdSnapPending = true;
                             queued = true;
                         }
