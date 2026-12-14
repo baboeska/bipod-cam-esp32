@@ -56,15 +56,15 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-#define BOARD_AI_THINKER
-//#define BOARD_XIAO_ESP32S3_SENSE
+//#define BOARD_AI_THINKER
+#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
 
-const char* FACTORY_SSID1 = "ssid";
-const char* FACTORY_PASS1 = "pass";
+const char* FACTORY_SSID1 = "Home";
+const char* FACTORY_PASS1 = "password1";
 
 const char* FACTORY_SSID2 = "Starlink";
 const char* FACTORY_PASS2 = "password2";
@@ -78,17 +78,17 @@ const char* FACTORY_PASS2 = "password2";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
-IPAddress STATIC_IP         (192, 168, 50, 101);
-IPAddress STATIC_GATEWAY    (192, 168, 50, 1);
+IPAddress STATIC_IP         (192, 168, 1, 101);
+IPAddress STATIC_GATEWAY    (192, 168, 1, 1);
 IPAddress STATIC_SUBNET     (255, 255, 255, 0);
-IPAddress STATIC_DNS1       (192, 168, 50, 1);
+IPAddress STATIC_DNS1       (192, 168, 1, 1);
 
 #define FORCE_WPA3_PMF      true
 
 // ==========================================
 // 2. NTP & TIMEZONE
 // ==========================================
-const char* NTP_PRIMARY     = "192.168.50.1";
+const char* NTP_PRIMARY     = "192.168.1.1";
 const char* NTP_SECONDARY   = "nz.pool.ntp.org";
 const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 
