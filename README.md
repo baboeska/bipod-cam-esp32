@@ -5,6 +5,7 @@
 > ESP32 camera firmware designed for unattended image collection, monitoring, and edge deployments.
 
 BIPOD-CAM records images to SD card, streams MJPEG to multiple clients, survives network outages, maintains time awareness across reboots, and continues operating without cloud services.
+Currently experimental software.
 
 Supported hardware:
 
