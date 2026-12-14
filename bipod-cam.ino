@@ -50,7 +50,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "mbedtls/md.h"
 #include "esp_mac.h"
 #include "img_converters.h"
 #include "WiFi.h"
@@ -103,7 +102,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define CAM_FRAMESIZE           FRAMESIZE_HD
 #endif
 #ifndef CAM_JPEG_QUALITY
-#define CAM_JPEG_QUALITY        12
+#define CAM_JPEG_QUALITY        30
 #endif
 
 #ifndef FALLBACK_INTERVAL_S
@@ -124,7 +123,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define AUDIO_MAX_EVENTS_PER_DAY       24
 #define VISUAL_MAX_EVENTS_PER_DAY      24
 
-#define AUDIO_RMS_THRESHOLD             3000.0f
+#define AUDIO_RMS_THRESHOLD             4000.0f
 #define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
 
 #define VISUAL_ACTIVITY_ENABLED           1
@@ -188,7 +187,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 static const char* STOLEN_DEVICE_WARNING =
     "\n"
     "================================================================\n"
-    "  THIS DEVICE REQUIRES MANUFACTURER RESET.\n"
+    "  THIS DEVICE REQUIRES MANUFACTURER REPAIR.\n"
     "  "
     "================================================================\n";
 
@@ -1134,138 +1133,73 @@ void markNtpSuccessFromBackground() {
 // ==========================================
 // 15. HTTP HANDLERS
 // ==========================================
+
 void handleHttpRoot() {
     String ip = WiFi.localIP().toString();
+    String streamUrl = "http://" + ip + ":" + String(STREAM_PORT) + "/";
     String html =
-        "<!DOCTYPE html><html><head><title>Bipod-Cam</title>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<style>"
-        "body{font-family:sans-serif;background:#111;color:#eee;padding:16px;max-width:800px}"
-        "img{max-width:100%;border:1px solid #333;border-radius:6px}"
-        "a{color:#58a6ff}"
-        "button{background:#222;color:#eee;border:1px solid #555;border-radius:6px;"
-        "padding:10px 16px;margin:4px;font-size:16px;cursor:pointer}"
-        "button:active{background:#444}"
-        "button.danger{background:#522;border-color:#a55}"
-        "input{background:#222;color:#eee;border:1px solid #555;border-radius:4px;"
-        "padding:8px;margin:4px 0;width:100%;box-sizing:border-box;font-size:14px}"
-        "label{display:block;margin-top:12px;color:#aaa;font-size:12px}"
-        "fieldset{border:1px solid #333;border-radius:6px;padding:12px;margin:12px 0}"
-        "legend{padding:0 8px;color:#58a6ff}"
-        "#msg{margin-top:12px;padding:8px;border-radius:4px;display:none}"
-        "#msg.ok{background:#252;color:#8f8;display:block}"
-        "#msg.err{background:#522;color:#f88;display:block}"
-        "</style></head><body>"
-        "<h2>Bipod-Cam (" BOARD_NAME ")</h2>"
-        "<p><a href='/jpg'>/jpg</a> | "
-        "<a href='/trigger'>/trigger</a> | "
-        "<a href='/status'>/status</a> | "
-        "<a href='/reboots'>/reboots</a> | "
-        "<a href='http://" + ip + ":" + String(STREAM_PORT) + "/'>:" + String(STREAM_PORT) + " (MJPEG)</a></p>"
+        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Bipod-Cam</title></head><body>"
+        "<h3>Bipod-Cam (" BOARD_NAME ")</h3>"
+        "<p><a href='/jpg'>/jpg</a> | <a href='/trigger'>/trigger</a> | "
+        "<a href='/status'>/status</a> | <a href='/reboots'>/reboots</a> | "
+        "<a href='" + streamUrl + "'>:" + String(STREAM_PORT) + " (MJPEG)</a></p>"
 
-        "<fieldset><legend>SD Card</legend>"
-        "<button onclick=\"act('/eject')\">Safe Eject</button>"
-        "<button onclick=\"act('/remount')\">Remount</button>"
-        "</fieldset>"
+        "<p>SD: <button onclick=\"act('/eject')\">Safe Eject</button> "
+        "<button onclick=\"act('/remount')\">Remount</button></p>"
 
-        "<fieldset><legend>Camera Orientation</legend>"
-        "<label style='display:inline-block;margin-right:16px'>"
-        "<input id='hmirror' type='checkbox' style='width:auto;margin-right:6px'>"
-        "Mirror horizontally</label>"
-        "<label style='display:inline-block'>"
-        "<input id='vflip' type='checkbox' style='width:auto;margin-right:6px'>"
-        "Flip vertically</label>"
-        "<p style='color:#aaa;font-size:12px;margin-top:12px'>"
-        "Changes apply immediately, no reboot. Persisted to NVS."
-        "</p>"
-        "<button onclick=\"saveOrientation()\">Apply</button>"
-        "</fieldset>"
+        "<p><label><input id='hmirror' type='checkbox'> Mirror horizontally</label> "
+        "<label><input id='vflip' type='checkbox'> Flip vertically</label> "
+        "<button onclick='saveOrientation()'>Apply</button></p>"
 
-        "<fieldset><legend>Wi-Fi Configuration</legend>"
-        "<label>Primary SSID</label>"
-        "<input id='ssid1' type='text' placeholder='(not configured)'>"
-        "<label>Primary Password (leave blank to keep current)</label>"
-        "<input id='pass1' type='password' placeholder='(unchanged)'>"
-        "<label>Secondary SSID (optional fallback)</label>"
-        "<input id='ssid2' type='text' placeholder='(not configured)'>"
-        "<label>Secondary Password (leave blank to keep current)</label>"
-        "<input id='pass2' type='password' placeholder='(unchanged)'>"
-        "<p style='color:#aaa;font-size:12px;margin-top:12px'>"
-        "Saving will reboot the device. Existing passwords are not shown — "
-        "leave password fields blank to keep them, or enter new ones to replace."
-        "</p>"
-        "<button class='danger' onclick=\"saveWifi()\">Save and Reboot</button>"
-        "</fieldset>"
+        "<form onsubmit='saveWifi(event)'>"
+        "<p>SSID 1: <input id='ssid1' name='ssid1'> "
+        "Pass 1: <input id='pass1' name='pass1' type='password' placeholder='(unchanged)'></p>"
+        "<p>SSID 2: <input id='ssid2' name='ssid2'> "
+        "Pass 2: <input id='pass2' name='pass2' type='password' placeholder='(unchanged)'></p>"
+        "<button onclick='saveWifi(event)'>Save and Reboot</button>"
+        "</form>"
 
-        "<div id='msg'></div>"
-        "<img src='http://" + ip + ":" + String(STREAM_PORT) + "/' alt='Live Stream'/>"
+        "<pre id='msg'></pre>"
+        "<img src='" + streamUrl + "' alt='Live Stream' style='max-width:100%'>"
 
         "<script>"
-        "function setMsg(t, ok){"
-        "  const m = document.getElementById('msg');"
-        "  m.textContent = t; m.className = ok ? 'ok' : 'err';"
-        "}"
+        "const msg = document.getElementById('msg');"
+        "const show = (t, err) => { msg.textContent = t; msg.style.color = err ? 'crimson' : ''; };"
         "async function act(u){"
-        "  setMsg('working...', true);"
-        "  try{"
-        "    const r = await fetch(u);"
-        "    const j = await r.json();"
-        "    setMsg(JSON.stringify(j), r.ok);"
-        "  }catch(e){ setMsg('error: '+e, false); }"
-        "}"
-        "async function loadCurrentWifi(){"
-        "  try{"
-        "    const r = await fetch('/wifi');"
-        "    const j = await r.json();"
-        "    if(j.primary){"
-        "      document.getElementById('ssid1').value = j.primary.ssid || '';"
-        "    }"
-        "    if(j.secondary){"
-        "      document.getElementById('ssid2').value = j.secondary.ssid || '';"
-        "    }"
-        "  }catch(e){ console.log(e); }"
-        "}"
-        "async function saveWifi(){"
-        "  if(!confirm('Save new Wi-Fi configuration and reboot?')) return;"
-        "  const fd = new FormData();"
-        "  fd.append('ssid1', document.getElementById('ssid1').value);"
-        "  fd.append('pass1', document.getElementById('pass1').value);"
-        "  fd.append('ssid2', document.getElementById('ssid2').value);"
-        "  fd.append('pass2', document.getElementById('pass2').value);"
-        "  setMsg('saving and rebooting...', true);"
-        "  try{"
-        "    const r = await fetch('/wifi', {method:'POST', body:fd});"
-        "    await r.json();"
-        "    setMsg('Saved. Rebooting. Reconnect in ~10 seconds.', true);"
-        "  }catch(e){"
-        "    setMsg('rebooting (connection dropped as expected)', true);"
-        "  }"
-        "}"
-        "async function loadOrientation(){"
-        "  try{"
-        "    const r = await fetch('/orientation');"
-        "    const j = await r.json();"
-        "    document.getElementById('hmirror').checked = !!j.hmirror;"
-        "    document.getElementById('vflip').checked = !!j.vflip;"
-        "  }catch(e){ console.log(e); }"
+        "  show('working...');"
+        "  try{ const r = await fetch(u); show(JSON.stringify(await r.json()), !r.ok); }"
+        "  catch(e){ show('error: ' + e, true); }"
         "}"
         "async function saveOrientation(){"
         "  const fd = new FormData();"
-        "  fd.append('hmirror', document.getElementById('hmirror').checked ? '1' : '0');"
-        "  fd.append('vflip', document.getElementById('vflip').checked ? '1' : '0');"
-        "  setMsg('applying...', true);"
-        "  try{"
-        "    const r = await fetch('/orientation', {method:'POST', body:fd});"
-        "    const j = await r.json();"
-        "    setMsg('Orientation saved: ' + JSON.stringify(j), r.ok);"
-        "  }catch(e){ setMsg('error: ' + e, false); }"
+        "  fd.append('hmirror', hmirror.checked ? '1' : '0');"
+        "  fd.append('vflip', vflip.checked ? '1' : '0');"
+        "  show('applying...');"
+        "  try{ const r = await fetch('/orientation', {method:'POST', body:fd}); show('Orientation saved: ' + JSON.stringify(await r.json()), !r.ok); }"
+        "  catch(e){ show('error: ' + e, true); }"
         "}"
-        "loadCurrentWifi();"
-        "loadOrientation();"
-        "</script>"
-        "</body></html>";
+        "async function saveWifi(e){"
+        "  e.preventDefault();"
+        "  if(!confirm('Save new Wi-Fi configuration and reboot?')) return;"
+        "  const fd = new FormData(e.target);"
+        "  show('saving and rebooting...');"
+        "  try{ await fetch('/wifi', {method:'POST', body:fd}); show('Saved. Rebooting. Reconnect in ~10 seconds.'); }"
+        "  catch(_){ show('rebooting (connection dropped as expected)'); }"
+        "}"
+        "(async()=>{"
+        "  try{"
+        "    const [w, o] = await Promise.all([fetch('/wifi').then(r=>r.json()), fetch('/orientation').then(r=>r.json())]);"
+        "    ssid1.value = w.primary?.ssid || ''; ssid2.value = w.secondary?.ssid || '';"
+        "    hmirror.checked = !!o.hmirror; vflip.checked = !!o.vflip;"
+        "  }catch(e){ console.log(e); }"
+        "})();"
+        "</script></body></html>";
     httpServer.send(200, "text/html", html);
 }
+
+
+
 
 void handleHttpJpg() {
     uint8_t* snapCopy = NULL;
