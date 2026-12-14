@@ -2843,7 +2843,7 @@ void setup() {
 
             setNetworkServicesActive(g_wifiOnline && WiFi.status() == WL_CONNECTED);
 
-#ifdef BOARD_HAS_MICROPHONE
+#if BOARD_HAS_MICROPHONE
             if (initMic()) {
                 if (xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0) != pdPASS) {
                     Serial.println("[AUDIO] ERROR: Task creation failed");
