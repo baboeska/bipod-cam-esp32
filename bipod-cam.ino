@@ -1,3 +1,4 @@
+// BIPOD_ACTIVITY_LIMITS_AUDIO_THRESHOLD_V1
 // BIPOD_PATCHSET_FRAME_FORENSICS_STORAGE_V1
 /*
   ============================================================
@@ -254,10 +255,30 @@ static const char* STOLEN_DEVICE_WARNING =
   #include "ESP_I2S.h"
 #endif
 
+// ==========================================
+// ACTIVITY CAPTURE SETTINGS
+// ==========================================
+// These limits are deliberately grouped here so users can adjust them easily.
+// Audio currently counts queued captures in a rolling 24-hour RAM window;
+// the counter is not yet calendar-day/NVS persistent.
+#define AUDIO_MAX_EVENTS_PER_DAY       12
+#define VISUAL_MAX_EVENTS_PER_DAY      12  // Reserved for optional visual activity mode
+
+// Audio RMS is calculated from one microphone buffer per measurement.
+// Samples have already been multiplied by AUDIO_GAIN before RMS is calculated.
+// 4000 is a cautious starting threshold; inspect logged RMS values to tune it.
+#define AUDIO_RMS_THRESHOLD             4000.0f
+#define AUDIO_TRIGGER_COOLDOWN_MS       60000UL
+
+// Visual activity remains disabled until its detector is implemented.
+#define VISUAL_ACTIVITY_ENABLED         0
+#define VISUAL_SCAN_LOW_POWER           1
+
 #if defined(HAS_ONBOARD_MIC)
-#define NOISE_RMS_THRESHOLD          2500.0f
-#define NOISE_TRIGGER_COOLDOWN_MS    60000UL
-#define NOISE_MAX_DAILY_TRIGGERS     12
+// Internal compatibility aliases used by the existing audio trigger code.
+#define NOISE_RMS_THRESHOLD          AUDIO_RMS_THRESHOLD
+#define NOISE_TRIGGER_COOLDOWN_MS    AUDIO_TRIGGER_COOLDOWN_MS
+#define NOISE_MAX_DAILY_TRIGGERS     AUDIO_MAX_EVENTS_PER_DAY
 #define NOISE_DAILY_WINDOW_MS        86400000UL
 #endif
 
@@ -1807,35 +1828,44 @@ bool isValidJpeg(const uint8_t* buf, size_t len) {
 // ==========================================
 // 17a. ESP32 CAPTURE-PROVENANCE
 // ==========================================
+
 static bool compute_jpeg_sha256_hex(const uint8_t* buf, size_t len,
                                     char* out_hex, size_t out_hex_cap) {
     if (!buf || len == 0 || !out_hex || out_hex_cap < 65) return false;
 
     uint8_t digest[32];
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    if (mbedtls_sha256_starts(&ctx, 0) != 0) {
-        mbedtls_sha256_free(&ctx);
-        return false;
+    const mbedtls_md_info_t* md_info =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+
+    if (!md_info) return false;
+
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+
+    bool success = false;
+
+    if (mbedtls_md_setup(&ctx, md_info, 0) == 0 &&
+        mbedtls_md_starts(&ctx) == 0 &&
+        mbedtls_md_update(&ctx, buf, len) == 0 &&
+        mbedtls_md_finish(&ctx, digest) == 0) {
+        success = true;
     }
-    if (mbedtls_sha256_update(&ctx, buf, len) != 0) {
-        mbedtls_sha256_free(&ctx);
-        return false;
-    }
-    if (mbedtls_sha256_finish(&ctx, digest) != 0) {
-        mbedtls_sha256_free(&ctx);
-        return false;
-    }
-    mbedtls_sha256_free(&ctx);
+
+    mbedtls_md_free(&ctx);
+
+    if (!success) return false;
 
     static const char* HEX_CHARS = "0123456789abcdef";
+
     for (int i = 0; i < 32; i++) {
         out_hex[i * 2]     = HEX_CHARS[(digest[i] >> 4) & 0x0F];
         out_hex[i * 2 + 1] = HEX_CHARS[digest[i] & 0x0F];
     }
+
     out_hex[64] = '\0';
     return true;
 }
+
 
 static int build_capture_xmp_segment(uint8_t* out, size_t out_cap,
                                      const char* jpeg_sha256) {
