@@ -31,7 +31,6 @@
 */
 
 #include <Arduino.h>
-#include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <time.h>
@@ -52,6 +51,7 @@
 #include "mbedtls/md.h"
 #include "esp_mac.h"
 #include "img_converters.h"
+#include "WiFi.h"
 
 // ==========================================
 // BOARD SELECTION — change this line
@@ -62,11 +62,13 @@
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* FACTORY_SSID1 = "ssid1";
-const char* FACTORY_PASS1 = "pass1";
+
+const char* FACTORY_SSID1 = "ssid";
+const char* FACTORY_PASS1 = "pass";
 
 const char* FACTORY_SSID2 = "Starlink";
 const char* FACTORY_PASS2 = "password2";
+
 
 // Note:
 // These factory credentials are compiled into the firmware image.
@@ -76,17 +78,17 @@ const char* FACTORY_PASS2 = "password2";
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
 #define USE_STATIC_IP       false
-IPAddress STATIC_IP         (192, 168, 30, 101);
-IPAddress STATIC_GATEWAY    (192, 168, 30, 1);
+IPAddress STATIC_IP         (192, 168, 50, 101);
+IPAddress STATIC_GATEWAY    (192, 168, 50, 1);
 IPAddress STATIC_SUBNET     (255, 255, 255, 0);
-IPAddress STATIC_DNS1       (192, 168, 30, 1);
+IPAddress STATIC_DNS1       (192, 168, 50, 1);
 
 #define FORCE_WPA3_PMF      true
 
 // ==========================================
 // 2. NTP & TIMEZONE
 // ==========================================
-const char* NTP_PRIMARY     = "192.168.30.1";
+const char* NTP_PRIMARY     = "192.168.50.1";
 const char* NTP_SECONDARY   = "nz.pool.ntp.org";
 const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 
@@ -126,7 +128,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 // Optional forensic enrichment. Set to 0 to bypass hashing/XMP generation.
 // JPEG capture and storage continue when this is disabled or enrichment fails.
 #ifndef BIPOD_FORENSICS_ENABLED
-#define BIPOD_FORENSICS_ENABLED 1
+#define BIPOD_FORENSICS_ENABLED 0 // Currently bypassing
 #endif
 
 // ==========================================
@@ -147,10 +149,10 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 // Visual activity remains disabled until its detector is implemented.
 #define VISUAL_ACTIVITY_ENABLED           1
 #define VISUAL_SCAN_LOW_POWER             0
-#define VISUAL_SCAN_INTERVAL_MS           2000UL
+#define VISUAL_SCAN_INTERVAL_MS           1500UL
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
-#define VISUAL_CHANGE_PIXEL_THRESHOLD     28
-#define VISUAL_CHANGE_PERCENT_THRESHOLD   8
+#define VISUAL_CHANGE_PIXEL_THRESHOLD     15
+#define VISUAL_CHANGE_PERCENT_THRESHOLD   7
 #define VISUAL_CHANGE_COOLDOWN_MS         180000UL
 
 // ==========================================
@@ -1696,23 +1698,29 @@ void writeSnapshotToSD(const uint8_t* buf,
 
 #if BIPOD_FORENSICS_ENABLED
     char snapSha256[65] = "";
-    if (compute_jpeg_sha256_hex(buf, len, snapSha256, sizeof(snapSha256))) {
-        int segLen = build_capture_xmp_segment(
-            forensicSeg, sizeof(forensicSeg), snapSha256);
-        static const char XMP_HDR[] = "http://ns.adobe.com/xap/1.0/\x00";
-        const size_t xmpHdrLen = sizeof(XMP_HDR) - 1;
-        if (segLen > 0 && (size_t)segLen > 4 + xmpHdrLen) {
-            forensicXml = forensicSeg + 4 + xmpHdrLen;
-            forensicXmlLen = (size_t)segLen - 4 - xmpHdrLen;
+    if (compute_jpeg_sha256_hex(
+            buf,
+            len,
+            snapSha256,
+            sizeof(snapSha256))) {
+        int segLen =
+            build_capture_xmp_segment(
+                forensicSeg,
+                sizeof(forensicSeg),
+                snapSha256);
+        const size_t xmpHdrLen =
+            sizeof(XMP_HDR) - 1;
+        if (segLen > 0 &&
+            (size_t)segLen > 4 + xmpHdrLen) {
+
+            forensicXml =
+                forensicSeg + 4 + xmpHdrLen;
+
+            forensicXmlLen =
+                (size_t)segLen - 4 - xmpHdrLen;
             forensicReady = true;
-        } else {
-            Serial.println("[FORENSICS] XMP generation failed; bypassing enrichment");
         }
-    } else {
-        Serial.println("[FORENSICS] SHA-256 failed; bypassing enrichment");
     }
-#else
-    Serial.println("[FORENSICS] Disabled by BIPOD_FORENSICS_ENABLED; direct storage");
 #endif
 
     enforceRingBuffer();
