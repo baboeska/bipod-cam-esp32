@@ -1,5 +1,3 @@
-// BIPOD_ACTIVITY_LIMITS_AUDIO_THRESHOLD_V1
-// BIPOD_PATCHSET_FRAME_FORENSICS_STORAGE_V1
 /*
   ============================================================
   BIPOD-CAM
@@ -22,7 +20,7 @@
       credentials are wiped and the device enters silent
       evidence-recording mode
     * Persistent time state + reboot history log (survives reboot via SD)
-    * Noise-triggered snapshot (mic -> RMS -> SD, up to 12/day)
+    * Noise-triggered snapshot (mic -> RMS -> SD)
     * Local illumination-compensated visual activity detector
     * Watchdog supervision on all critical tasks
 
