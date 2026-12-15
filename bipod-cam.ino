@@ -61,11 +61,11 @@
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* FACTORY_SSID1 = "Home";
-const char* FACTORY_PASS1 = "password1";
+const char* FACTORY_SSID1 = "wifi1";
+const char* FACTORY_PASS1 = "pass1";
 
-const char* FACTORY_SSID2 = "starlink";
-const char* FACTORY_PASS2 = "password2";
+const char* FACTORY_SSID2 = "wifi2";
+const char* FACTORY_PASS2 = "pass2";
 
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
