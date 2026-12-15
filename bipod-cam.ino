@@ -20,7 +20,7 @@
       credentials are wiped and the device enters silent
       evidence-recording mode
     * Persistent time state + reboot history log (survives reboot via SD)
-    * Noise-triggered snapshot (mic -> RMS -> SD)
+    * Noise-triggered snapshot (mic -> RMS -> SD, up to 12/day)
     * Local illumination-compensated visual activity detector
     * Watchdog supervision on all critical tasks
 
@@ -55,17 +55,17 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-#define BOARD_AI_THINKER
-//#define BOARD_XIAO_ESP32S3_SENSE
+//#define BOARD_AI_THINKER
+#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* FACTORY_SSID1 = "wifi1";
-const char* FACTORY_PASS1 = "pass1";
+const char* FACTORY_SSID1 = "Home";
+const char* FACTORY_PASS1 = "password1";
 
-const char* FACTORY_SSID2 = "wifi2";
-const char* FACTORY_PASS2 = "pass2";
+const char* FACTORY_SSID2 = "starlink";
+const char* FACTORY_PASS2 = "password2";
 
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
@@ -129,7 +129,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define VISUAL_SCAN_INTERVAL_MS           1500UL
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
 #define VISUAL_CHANGE_PIXEL_THRESHOLD     15
-#define VISUAL_CHANGE_PERCENT_THRESHOLD   8
+#define VISUAL_CHANGE_PERCENT_THRESHOLD   13
 #define VISUAL_CHANGE_COOLDOWN_MS         60000UL
 
 // ==========================================
@@ -181,6 +181,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define TAMPER_NVS_KEY_FACTORY_SEEDED "factory_seeded"
 #define TAMPER_NVS_KEY_HMIRROR        "hmirror"
 #define TAMPER_NVS_KEY_VFLIP          "vflip"
+#define TAMPER_NVS_KEY_FRAMESIZE      "framesize"
 
 static const char* STOLEN_DEVICE_WARNING =
     "\n"
@@ -425,6 +426,7 @@ static const char* AUDIO_HTTP_HEADER =
 // 9. FORWARD DECLARATIONS
 // ==========================================
 void handleHttpOrientation();
+void handleHttpResolution();
 bool tryRemountSD();
 bool readTimeState();
 bool writeTimeState(const char* boot_reason);
@@ -1170,6 +1172,8 @@ void handleHttpRoot() {
         "<p><label><input id='hmirror' type='checkbox'> Mirror horizontally</label> "
         "<label><input id='vflip' type='checkbox'> Flip vertically</label> "
         "<button onclick='saveOrientation()'>Apply</button></p>"
+        "<p>Resolution: <select id='resSelect'></select> "
+        "<button onclick='saveResolution()'>Apply &amp; Reboot</button></p>"
 
         "<form onsubmit='saveWifi(event)'>"
         "<p>SSID 1: <input id='ssid1' name='ssid1'> "
@@ -1206,11 +1210,25 @@ void handleHttpRoot() {
         "  try{ await fetch('/wifi', {method:'POST', body:fd}); show('Saved. Rebooting. Reconnect in ~10 seconds.'); }"
         "  catch(_){ show('rebooting (connection dropped as expected)'); }"
         "}"
+        "async function saveResolution(){"
+        "  const val = resSelect.value;"
+        "  if(!confirm('Change resolution and reboot (res_change)?')) return;"
+        "  const fd = new FormData(); fd.append('framesize', val);"
+        "  show('saving resolution and rebooting...');"
+        "  try{ await fetch('/resolution', {method:'POST', body:fd}); show('Rebooting (res_change). Reconnect in ~10 seconds.'); }"
+        "  catch(_){ show('rebooting (connection dropped as expected)'); }"
+        "}"
         "(async()=>{"
         "  try{"
-        "    const [w, o] = await Promise.all([fetch('/wifi').then(r=>r.json()), fetch('/orientation').then(r=>r.json())]);"
+        "    const [w, o, r] = await Promise.all(["
+        "      fetch('/wifi').then(x=>x.json()),"
+        "      fetch('/orientation').then(x=>x.json()),"
+        "      fetch('/resolution').then(x=>x.json())"
+        "    ]);"
         "    ssid1.value = w.primary?.ssid || ''; ssid2.value = w.secondary?.ssid || '';"
         "    hmirror.checked = !!o.hmirror; vflip.checked = !!o.vflip;"
+        "    resSelect.innerHTML = (r.options || []).map(opt => `<option value=\"${opt.value}\">${opt.label}</option>`).join('');"
+        "    if(r.current !== undefined) resSelect.value = String(r.current);"
         "  }catch(e){ console.log(e); }"
         "})();"
         "</script></body></html>";
@@ -1505,6 +1523,91 @@ void handleHttpOrientation() {
     httpServer.send(405, "text/plain", "Method not allowed");
 }
 
+struct SupportedFramesize {
+    framesize_t size;
+    const char* label;
+};
+
+static const SupportedFramesize SUPPORTED_FRAMESIZES[] = {
+    { FRAMESIZE_QVGA,  "QVGA (320x240)" },
+    { FRAMESIZE_VGA,   "VGA (640x480)" },
+    { FRAMESIZE_SVGA,  "SVGA (800x600)" },
+    { FRAMESIZE_HD,    "HD (1280x720)" },
+    { FRAMESIZE_SXGA,  "SXGA (1280x1024)" },
+    { FRAMESIZE_UXGA,  "UXGA (1600x1200)" }
+};
+static constexpr size_t SUPPORTED_FRAMESIZE_COUNT =
+    sizeof(SUPPORTED_FRAMESIZES) / sizeof(SUPPORTED_FRAMESIZES[0]);
+
+static bool isSupportedFramesize(int val) {
+    for (size_t i = 0; i < SUPPORTED_FRAMESIZE_COUNT; i++) {
+        if ((int)SUPPORTED_FRAMESIZES[i].size == val) return true;
+    }
+    return false;
+}
+
+static const char* framesizeLabel(framesize_t fs) {
+    for (size_t i = 0; i < SUPPORTED_FRAMESIZE_COUNT; i++) {
+        if (SUPPORTED_FRAMESIZES[i].size == fs) return SUPPORTED_FRAMESIZES[i].label;
+    }
+    return "Custom";
+}
+
+static framesize_t getActiveFramesize() {
+    framesize_t defFs = (framesize_t)CAM_FRAMESIZE;
+    if (!initNVS()) return defFs;
+    int stored = g_nvs.getInt(TAMPER_NVS_KEY_FRAMESIZE, (int)defFs);
+    return isSupportedFramesize(stored) ? (framesize_t)stored : defFs;
+}
+
+void handleHttpResolution() {
+    httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
+    if (httpServer.method() == HTTP_GET) {
+        framesize_t cur = getActiveFramesize();
+        String json = "{\"current\":" + String((int)cur) +
+                      ",\"label\":\"" + String(framesizeLabel(cur)) + "\",\"options\":[";
+        for (size_t i = 0; i < SUPPORTED_FRAMESIZE_COUNT; i++) {
+            if (i > 0) json += ",";
+            json += "{\"value\":" + String((int)SUPPORTED_FRAMESIZES[i].size) +
+                    ",\"label\":\"" + String(SUPPORTED_FRAMESIZES[i].label) + "\"}";
+        }
+        json += "]}";
+        httpServer.send(200, "application/json", json);
+        return;
+    }
+
+    if (httpServer.method() == HTTP_POST) {
+        if (!httpServer.hasArg("framesize")) {
+            httpServer.send(400, "application/json", "{\"error\":\"missing framesize\"}");
+            return;
+        }
+        int requested = httpServer.arg("framesize").toInt();
+        if (!isSupportedFramesize(requested)) {
+            httpServer.send(400, "application/json", "{\"error\":\"unsupported framesize\"}");
+            return;
+        }
+        if (!initNVS()) {
+            httpServer.send(500, "application/json", "{\"error\":\"NVS unavailable\"}");
+            return;
+        }
+
+        g_nvs.putInt(TAMPER_NVS_KEY_FRAMESIZE, requested);
+        Serial.printf("[CAM] Resolution saved (%s), rebooting with reason res_change\n",
+                      framesizeLabel((framesize_t)requested));
+        httpServer.send(200, "application/json",
+                        "{\"saved\":true,\"rebooting\":true,\"reason\":\"res_change\"}");
+
+        delay(400);
+        persistBeforeReboot("res_change");
+        delay(400);
+        ESP.restart();
+        return;
+    }
+
+    httpServer.send(405, "text/plain", "Method not allowed");
+}
+
 // ==========================================
 // 16. SD INIT, RING BUFFER, SNAPSHOT
 // ==========================================
@@ -1743,7 +1846,9 @@ bool initCamera() {
     config.pin_sccb_scl = ACTIVE_BOARD.siocPin;
     config.pin_pwdn     = ACTIVE_BOARD.pwdnPin;
     config.pin_reset    = ACTIVE_BOARD.resetPin;
-    config.frame_size   = CAM_FRAMESIZE;
+    config.frame_size   = getActiveFramesize();
+    Serial.printf("[CAM] Target frame_size: %s (%d)\n",
+                  framesizeLabel(config.frame_size), (int)config.frame_size);
     config.xclk_freq_hz = 17000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.jpeg_quality = CAM_JPEG_QUALITY;
@@ -2078,10 +2183,12 @@ void cameraCaptureTask(void* pvParameters) {
 
         bool updatedShared = false;
         if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
-            if (fb->len > sharedJpegCap) {
-                uint8_t* nb = (uint8_t*)heap_caps_realloc(sharedJpegBuf, fb->len + 2048,
-                                                          MALLOC_CAP_SPIRAM);
-                if (nb) { sharedJpegBuf = nb; sharedJpegCap = fb->len + 2048; }
+            if (fb->len > sharedJpegCap && fb->len <= MAX_JPEG_BYTES) {
+                size_t nextCap = fb->len + 2048;
+                if (nextCap > MAX_JPEG_BYTES) nextCap = MAX_JPEG_BYTES;
+                uint8_t* nb = (uint8_t*)heap_caps_realloc(sharedJpegBuf, nextCap,
+                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (nb) { sharedJpegBuf = nb; sharedJpegCap = nextCap; }
             }
             if (sharedJpegBuf && fb->len <= sharedJpegCap) {
                 memcpy(sharedJpegBuf, fb->buf, fb->len);
@@ -2194,11 +2301,13 @@ void streamPushTask(void* pvParameters) {
             if (xSemaphoreTake(frameMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
                 if (frameCounter != currentFrameId &&
                     sharedJpegLen > 0 && sharedJpegBuf != NULL) {
-                    if (sharedJpegLen > localCap) {
+                    if (sharedJpegLen > localCap && sharedJpegLen <= MAX_JPEG_BYTES) {
+                        size_t nextCap = sharedJpegLen + 2048;
+                        if (nextCap > MAX_JPEG_BYTES) nextCap = MAX_JPEG_BYTES;
                         uint8_t* nb = (uint8_t*)heap_caps_realloc(
-                            localCopy, sharedJpegLen + 2048,
+                            localCopy, nextCap,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                        if (nb) { localCopy = nb; localCap = sharedJpegLen + 2048; }
+                        if (nb) { localCopy = nb; localCap = nextCap; }
                     }
                     if (localCopy && sharedJpegLen <= localCap) {
                         memcpy(localCopy, sharedJpegBuf, sharedJpegLen);
@@ -2738,6 +2847,8 @@ void setup() {
             httpServer.on("/wifi",        HTTP_POST, handleHttpWifi);
             httpServer.on("/orientation", HTTP_GET,  handleHttpOrientation);
             httpServer.on("/orientation", HTTP_POST, handleHttpOrientation);
+            httpServer.on("/resolution",  HTTP_GET,  handleHttpResolution);
+            httpServer.on("/resolution",  HTTP_POST, handleHttpResolution);
 
             setNetworkServicesActive(g_wifiOnline && WiFi.status() == WL_CONNECTED);
 
@@ -2795,6 +2906,31 @@ void setup() {
 // ==========================================
 // 20. LOOP
 // ==========================================
+static void logWifiStatusFeed() {
+    static unsigned long lastWifiLogMs = 0;
+    const unsigned long WIFI_LOG_INTERVAL_MS = 10000UL;
+
+    if (millis() - lastWifiLogMs < WIFI_LOG_INTERVAL_MS) return;
+    lastWifiLogMs = millis();
+
+    if (g_stolenMode) return;
+
+    if (WiFi.status() == WL_CONNECTED && g_wifiOnline) {
+        String ipStr = WiFi.localIP().toString();
+        Serial.printf("[WIFI] Connected | IP: %s | RSSI: %d dBm | HTTP: http://%s/ | Stream: http://%s:%d/\n",
+                      ipStr.c_str(),
+                      WiFi.RSSI(),
+                      ipStr.c_str(),
+                      ipStr.c_str(),
+                      STREAM_PORT);
+    } else {
+        Serial.printf("[WIFI] Disconnected (status=%d, offline=%llus)\n",
+                      (int)WiFi.status(),
+                      (unsigned long long)getCurrentOfflineSecs());
+    }
+}
+
+
 void loop() {
     esp_task_wdt_reset();
 
