@@ -11,7 +11,7 @@
     - Seeed XIAO ESP32-S3 Sense
 
   Features:
-    * Multi-client MJPEG streaming (up to 6 clients)
+    * Multi-client MJPEG streaming (up to 5 clients)
     * Timelapse to SD card at fixed interval
     * Snapshot on loud noise or sufficient image change %
     * Hot-swap SD support (safe eject via web)
@@ -57,17 +57,17 @@
 // ==========================================
 // BOARD SELECTION — change this line
 // ==========================================
-//#define BOARD_AI_THINKER
-#define BOARD_XIAO_ESP32S3_SENSE
+#define BOARD_AI_THINKER
+//#define BOARD_XIAO_ESP32S3_SENSE
 
 // ==========================================
 // 1. WIFI, IDENTITY & NETWORK
 // ==========================================
-const char* FACTORY_SSID1 = "Home";
-const char* FACTORY_PASS1 = "password1";
+const char* FACTORY_SSID1 = "wifi1";
+const char* FACTORY_PASS1 = "pass1";
 
-const char* FACTORY_SSID2 = "Starlink";
-const char* FACTORY_PASS2 = "password2";
+const char* FACTORY_SSID2 = "wifi2";
+const char* FACTORY_PASS2 = "pass2";
 
 const char* DEVICE_HOSTNAME = "";   // "" = auto "esp32cam-XXXX" from MAC
 
@@ -93,13 +93,13 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 // ==========================================
 #define HTTP_PORT               80
 #define STREAM_PORT             81
-#define MAX_CLIENTS             6
+#define MAX_CLIENTS             5
 #define MIN_FREE_SPACE_MB       250
 #define WDT_TIMEOUT_S           30
 #define REBOOT_INTERVAL_MS      (14ULL * 24ULL * 3600ULL * 1000ULL)
 
 #ifndef CAM_FRAMESIZE
-#define CAM_FRAMESIZE           FRAMESIZE_XGA
+#define CAM_FRAMESIZE           FRAMESIZE_HD
 #endif
 #ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY        30
@@ -131,7 +131,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define VISUAL_SCAN_INTERVAL_MS           1500UL
 #define VISUAL_SCAN_LOW_POWER_INTERVAL_MS 5000UL
 #define VISUAL_CHANGE_PIXEL_THRESHOLD     15
-#define VISUAL_CHANGE_PERCENT_THRESHOLD   7
+#define VISUAL_CHANGE_PERCENT_THRESHOLD   8
 #define VISUAL_CHANGE_COOLDOWN_MS         60000UL
 
 // ==========================================
@@ -495,6 +495,17 @@ static void unmountSdHardware() {
 
 static void blinkBoardLed(int times, int onMs = 300, int offMs = 300) {
     if (ACTIVE_BOARD.statusLedPin < 0) return;
+
+    // Guard: on some board variants (notably XIAO ESP32S3 Sense) the
+    // user LED and the SD card chip-select share a GPIO. Toggling the
+    // LED there would pulse CS low and corrupt any in-flight SD
+    // transaction on the other core.
+    if (ACTIVE_BOARD.statusLedPin == ACTIVE_BOARD.sdCsPin) {
+        Serial.printf("[LED] Skipping blink: status LED pin %d == SD CS pin\n",
+                      ACTIVE_BOARD.statusLedPin);
+        return;
+    }
+
     pinMode(ACTIVE_BOARD.statusLedPin, OUTPUT);
     uint8_t onVal = ACTIVE_BOARD.statusLedActiveHigh ? HIGH : LOW;
     uint8_t offVal = ACTIVE_BOARD.statusLedActiveHigh ? LOW : HIGH;
@@ -1738,7 +1749,7 @@ bool initCamera() {
     config.xclk_freq_hz = 17000000;
     config.pixel_format = PIXFORMAT_JPEG;
     config.jpeg_quality = CAM_JPEG_QUALITY;
-    config.fb_count     = 1;
+    config.fb_count     = 2;
     config.fb_location  = CAMERA_FB_IN_PSRAM;
     config.grab_mode    = CAMERA_GRAB_LATEST;
 
@@ -1802,30 +1813,30 @@ static bool queueSnapshotFromBuf(const uint8_t* jpeg, size_t jpegLength,
 // ==========================================
 // VISUAL ACTIVITY DETECTOR
 // ==========================================
+
 #if VISUAL_ACTIVITY_ENABLED
 
 #if VISUAL_MAX_EVENTS_PER_DAY < 1
 #error "VISUAL_MAX_EVENTS_PER_DAY must be at least 1"
 #endif
 
-#if VISUAL_GRID_COLUMNS < 1 || VISUAL_GRID_ROWS < 1
-#error "Visual compensation grid dimensions must be positive"
+#ifndef VISUAL_SAMPLE_STRIDE
+#define VISUAL_SAMPLE_STRIDE 64        // Sample every Nth byte in JPEG scan payload
+#endif
+
+#ifndef VISUAL_MIN_BINS
+#define VISUAL_MIN_BINS 64
 #endif
 
 static uint8_t* visualJpegBuf = nullptr;
 static size_t visualJpegCap = 0;
 
-static uint8_t* visualRgbBuf = nullptr;
-static uint8_t* visualGrayCurrent = nullptr;
-static uint8_t* visualGrayBaseline = nullptr;
-
-static size_t visualPixelCount = 0;
-static uint16_t visualWidth = 0;
-static uint16_t visualHeight = 0;
-
 static bool visualBaselineReady = false;
 static uint32_t visualLastFrameCounter = 0;
 static uint8_t visualConfirmCount = 0;
+
+static size_t visualBaseLen = 0;
+static uint16_t visualBaseMeanX100 = 0; // Mean * 100 (0..25500)
 
 static bool visualHasTriggered = false;
 static uint32_t visualLastTriggerMs = 0;
@@ -1834,185 +1845,69 @@ static uint32_t visualEventTimes[VISUAL_MAX_EVENTS_PER_DAY] = {};
 static uint8_t visualEventHead = 0;
 static uint8_t visualEventCount = 0;
 
-static bool visualGetJpegDimensions(
-    const uint8_t* data,
-    size_t length,
-    uint16_t& width,
-    uint16_t& height
+static size_t visualFindScanStart(const uint8_t* buf, size_t len) {
+    if (!buf || len < 4) return 0;
+    for (size_t i = 2; i + 1 < len; i++) {
+        if (buf[i] == 0xFF && buf[i + 1] == 0xDA) { // SOS marker
+            if (i + 4 > len) return 0;
+            size_t sosLen = ((size_t)buf[i + 2] << 8) | buf[i + 3];
+            size_t dataStart = i + 2 + sosLen;
+            return (dataStart < len) ? dataStart : 0;
+        }
+    }
+    return 0;
+}
+
+static uint16_t visualSampleMeanX100(const uint8_t* buf, size_t len) {
+    size_t start = visualFindScanStart(buf, len);
+    size_t end = (len >= 2 && buf[len - 2] == 0xFF && buf[len - 1] == 0xD9) ? (len - 2) : len;
+    if (end <= start) {
+        start = 0;
+        end = len;
+    }
+
+    size_t span = end - start;
+    if (span == 0) return 0;
+
+    size_t stride = span / VISUAL_MIN_BINS;
+    if (stride == 0) stride = 1;
+    if ((size_t)VISUAL_SAMPLE_STRIDE < stride) stride = VISUAL_SAMPLE_STRIDE;
+
+    uint32_t sum = 0;
+    uint32_t count = 0;
+    for (size_t i = start; i < end; i += stride) {
+        sum += buf[i];
+        count++;
+    }
+    if (count == 0) return 0;
+    return (uint16_t)((sum * 100UL) / count);
+}
+
+static uint8_t visualCalcLightweightChangePercent(
+    const uint8_t* buf,
+    size_t len,
+    size_t baseLen,
+    uint16_t baseMeanX100
 ) {
-    if (!data || length < 4) return false;
-    if (data[0] != 0xFF || data[1] != 0xD8) return false;
+    uint16_t curMeanX100 = visualSampleMeanX100(buf, len);
 
-    size_t pos = 2;
-    while (pos + 1 < length) {
-        if (data[pos] != 0xFF) {
-            pos++;
-            continue;
-        }
-        while (pos < length && data[pos] == 0xFF) {
-            pos++;
-        }
-        if (pos >= length) return false;
-
-        uint8_t marker = data[pos++];
-        if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
-            continue;
-        }
-        if (marker == 0xD9 || marker == 0xDA) {
-            return false;
-        }
-        if (pos + 2 > length) return false;
-
-        uint16_t segmentLength = ((uint16_t)data[pos] << 8) | data[pos + 1];
-        if (segmentLength < 2 || segmentLength > length - pos) {
-            return false;
-        }
-
-        bool isSof =
-            marker == 0xC0 || marker == 0xC1 ||
-            marker == 0xC2 || marker == 0xC3 ||
-            marker == 0xC5 || marker == 0xC6 ||
-            marker == 0xC7 ||
-            marker == 0xC9 || marker == 0xCA ||
-            marker == 0xCB ||
-            marker == 0xCD || marker == 0xCE ||
-            marker == 0xCF;
-
-        if (isSof) {
-            if (segmentLength < 7) return false;
-            height = ((uint16_t)data[pos + 3] << 8) | data[pos + 4];
-            width  = ((uint16_t)data[pos + 5] << 8) | data[pos + 6];
-            return width > 0 && height > 0;
-        }
-
-        pos += segmentLength;
-    }
-    return false;
-}
-
-static bool visualEnsureAnalysisBuffers(uint16_t width, uint16_t height) {
-    size_t smallWidth = width / 8;
-    size_t smallHeight = height / 8;
-    if (smallWidth == 0 || smallHeight == 0) return false;
-    if (smallWidth > SIZE_MAX / smallHeight) return false;
-
-    size_t pixels = smallWidth * smallHeight;
-    if (pixels > VISUAL_MAX_ANALYSIS_BYTES / 4) {
-        Serial.printf("[VISUAL] Frame too large for analysis: %u x %u\n", width, height);
-        return false;
+    // 1) Relative byte-size shift (0..100 scale)
+    uint32_t sizePct = 0;
+    if (baseLen > 0) {
+        size_t diffLen = (len > baseLen) ? (len - baseLen) : (baseLen - len);
+        sizePct = (diffLen * 100UL) / baseLen;
+        if (sizePct > 100UL) sizePct = 100UL;
     }
 
-    if (pixels == visualPixelCount && visualRgbBuf && visualGrayCurrent && visualGrayBaseline) {
-        return true;
-    }
+    // 2) Sampled byte-mean shift (max raw byte delta is ~255 -> 25500 in x100)
+    int32_t meanDiff = (int32_t)curMeanX100 - (int32_t)baseMeanX100;
+    if (meanDiff < 0) meanDiff = -meanDiff;
+    uint32_t meanPct = ((uint32_t)meanDiff * 100UL) / 2500UL; // ~25 byte avg shift = 100%
+    if (meanPct > 100UL) meanPct = 100UL;
 
-    size_t rgbBytes = pixels * 2;
-    uint8_t* newRgb = (uint8_t*)heap_caps_malloc(rgbBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    uint8_t* newCurrent = (uint8_t*)heap_caps_malloc(pixels, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    uint8_t* newBaseline = (uint8_t*)heap_caps_malloc(pixels, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-    if (!newRgb || !newCurrent || !newBaseline) {
-        if (newRgb) heap_caps_free(newRgb);
-        if (newCurrent) heap_caps_free(newCurrent);
-        if (newBaseline) heap_caps_free(newBaseline);
-        Serial.println("[VISUAL] PSRAM analysis allocation failed");
-        return false;
-    }
-
-    if (visualRgbBuf) heap_caps_free(visualRgbBuf);
-    if (visualGrayCurrent) heap_caps_free(visualGrayCurrent);
-    if (visualGrayBaseline) heap_caps_free(visualGrayBaseline);
-
-    visualRgbBuf = newRgb;
-    visualGrayCurrent = newCurrent;
-    visualGrayBaseline = newBaseline;
-    visualPixelCount = pixels;
-    visualWidth = width;
-    visualHeight = height;
-    visualBaselineReady = false;
-    visualConfirmCount = 0;
-
-    Serial.printf("[VISUAL] Analysis resolution: %u x %u -> %u x %u\n",
-                  width, height, (unsigned)smallWidth, (unsigned)smallHeight);
-    return true;
-}
-
-static void visualConvertToGrayscale(const uint8_t* rgb565, uint8_t* grayscale, size_t pixels) {
-    const uint16_t* src = (const uint16_t*)rgb565;
-    for (size_t i = 0; i < pixels; i++) {
-        uint16_t pixel = src[i];
-        uint8_t r5 = (pixel >> 11) & 0x1F;
-        uint8_t g6 = (pixel >> 5) & 0x3F;
-        uint8_t b5 = pixel & 0x1F;
-
-        uint8_t r = (r5 << 3) | (r5 >> 2);
-        uint8_t g = (g6 << 2) | (g6 >> 4);
-        uint8_t b = (b5 << 3) | (b5 >> 2);
-
-        grayscale[i] = (uint8_t)((77UL * r + 150UL * g + 29UL * b) >> 8);
-    }
-}
-
-static uint8_t visualCalculateChangePercent(
-    const uint8_t* current,
-    const uint8_t* baseline,
-    size_t width,
-    size_t height
-) {
-    if (!current || !baseline || !width || !height) return 0;
-
-    size_t changedPixels = 0;
-
-    for (size_t gy = 0; gy < VISUAL_GRID_ROWS; gy++) {
-        size_t y0 = (gy * height) / VISUAL_GRID_ROWS;
-        size_t y1 = ((gy + 1) * height) / VISUAL_GRID_ROWS;
-        if (y1 <= y0) continue;
-
-        for (size_t gx = 0; gx < VISUAL_GRID_COLUMNS; gx++) {
-            size_t x0 = (gx * width) / VISUAL_GRID_COLUMNS;
-            size_t x1 = ((gx + 1) * width) / VISUAL_GRID_COLUMNS;
-            if (x1 <= x0) continue;
-
-            int32_t differenceSum = 0;
-            size_t regionPixels = 0;
-
-            for (size_t y = y0; y < y1; y++) {
-                const uint8_t* curRow = current + y * width;
-                const uint8_t* baseRow = baseline + y * width;
-                for (size_t x = x0; x < x1; x++) {
-                    differenceSum += (int32_t)curRow[x] - (int32_t)baseRow[x];
-                    regionPixels++;
-                }
-            }
-            if (!regionPixels) continue;
-
-            int32_t localBrightnessShift = differenceSum / (int32_t)regionPixels;
-
-            for (size_t y = y0; y < y1; y++) {
-                const uint8_t* curRow = current + y * width;
-                const uint8_t* baseRow = baseline + y * width;
-                for (size_t x = x0; x < x1; x++) {
-                    int32_t residual = ((int32_t)curRow[x] - (int32_t)baseRow[x]) - localBrightnessShift;
-                    if (abs(residual) >= VISUAL_CHANGE_PIXEL_THRESHOLD) {
-                        changedPixels++;
-                    }
-                }
-            }
-        }
-    }
-
-    size_t totalPixels = width * height;
-    if (!totalPixels) return 0;
-    return (uint8_t)((changedPixels * 100UL) / totalPixels);
-}
-
-static void visualUpdateBaseline(const uint8_t* current, uint8_t* baseline, size_t pixels) {
-    if (!current || !baseline) return;
-    for (size_t i = 0; i < pixels; i++) {
-        int16_t oldValue = baseline[i];
-        int16_t newValue = current[i];
-        baseline[i] = (uint8_t)(oldValue + ((newValue - oldValue) / VISUAL_BASELINE_DIVISOR));
-    }
+    // Combine conservatively (weighted blend)
+    uint32_t combined = (sizePct * 60UL + meanPct * 40UL) / 100UL;
+    return (combined > 100UL) ? 100U : (uint8_t)combined;
 }
 
 static uint8_t visualCountRecentEvents(uint32_t nowMs) {
@@ -2046,7 +1941,7 @@ static bool visualQueueSnapshot(const uint8_t* jpeg, size_t jpegLength) {
 void visualActivityTask(void* pvParameters) {
     (void)pvParameters;
     esp_task_wdt_add(NULL);
-    Serial.println("[VISUAL] Activity detector started");
+    Serial.println("[VISUAL] Lightweight activity detector started");
 
     visualJpegCap = VISUAL_MAX_JPEG_BYTES;
     visualJpegBuf = (uint8_t*)heap_caps_malloc(visualJpegCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2066,6 +1961,14 @@ void visualActivityTask(void* pvParameters) {
 
     while (true) {
         esp_task_wdt_reset();
+
+        if (!sdReady || sdEjected) {
+            visualBaselineReady = false;
+            visualConfirmCount = 0;
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+
         vTaskDelay(pdMS_TO_TICKS(scanIntervalMs));
 
         if (!frameMutex || xSemaphoreTake(frameMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -2084,34 +1987,14 @@ void visualActivityTask(void* pvParameters) {
 
         if (!haveFrame) continue;
 
-        uint16_t jpegWidth = 0;
-        uint16_t jpegHeight = 0;
-        if (!visualGetJpegDimensions(visualJpegBuf, jpegLength, jpegWidth, jpegHeight)) {
-            Serial.println("[VISUAL] Invalid JPEG dimensions");
-            continue;
-        }
-        if (!visualEnsureAnalysisBuffers(jpegWidth, jpegHeight)) {
-            continue;
-        }
-
-        size_t smallWidth = jpegWidth / 8;
-        size_t smallHeight = jpegHeight / 8;
-        size_t pixels = smallWidth * smallHeight;
-
-        bool decoded = jpg2rgb565_bounded(visualJpegBuf, jpegLength, visualRgbBuf,
-                                          pixels * 2, JPEG_IMAGE_SCALE_1_8);
-        if (!decoded) {
-            Serial.println("[VISUAL] JPEG decode failed");
-            continue;
-        }
-
-        visualConvertToGrayscale(visualRgbBuf, visualGrayCurrent, pixels);
+        uint16_t curMeanX100 = visualSampleMeanX100(visualJpegBuf, jpegLength);
 
         if (!visualBaselineReady) {
-            memcpy(visualGrayBaseline, visualGrayCurrent, pixels);
+            visualBaseLen = jpegLength;
+            visualBaseMeanX100 = curMeanX100;
             visualBaselineReady = true;
             visualConfirmCount = 0;
-            Serial.println("[VISUAL] Baseline established");
+            Serial.printf("[VISUAL] Baseline established (len=%u)\n", (unsigned)jpegLength);
             continue;
         }
 
@@ -2120,19 +2003,15 @@ void visualActivityTask(void* pvParameters) {
                            ((uint32_t)(nowMs - visualLastTriggerMs) < VISUAL_CHANGE_COOLDOWN_MS);
         bool dailyLimitReached = visualCountRecentEvents(nowMs) >= VISUAL_MAX_EVENTS_PER_DAY;
 
-        if (coolingDown || dailyLimitReached) {
-            visualUpdateBaseline(visualGrayCurrent, visualGrayBaseline, pixels);
-            visualConfirmCount = 0;
-            continue;
-        }
-
-        uint8_t changedPercent = visualCalculateChangePercent(visualGrayCurrent, visualGrayBaseline,
-                                                              smallWidth, smallHeight);
+        uint8_t changedPercent = visualCalcLightweightChangePercent(
+            visualJpegBuf, jpegLength, visualBaseLen, visualBaseMeanX100);
         Serial.printf("[VISUAL] changedPercent=%u\n", changedPercent);
 
-        if (changedPercent < VISUAL_CHANGE_PERCENT_THRESHOLD) {
+        if (coolingDown || dailyLimitReached || changedPercent < VISUAL_CHANGE_PERCENT_THRESHOLD) {
             visualConfirmCount = 0;
-            visualUpdateBaseline(visualGrayCurrent, visualGrayBaseline, pixels);
+            // Gentle baseline drift toward current frame
+            visualBaseLen = (visualBaseLen * 7 + jpegLength) / 8;
+            visualBaseMeanX100 = (uint16_t)(((uint32_t)visualBaseMeanX100 * 7 + curMeanX100) / 8);
             continue;
         }
 
@@ -2146,7 +2025,8 @@ void visualActivityTask(void* pvParameters) {
             visualHasTriggered = true;
             visualRecordEvent(nowMs);
             Serial.printf("[VISUAL] EVENT accepted: %u%% change\n", changedPercent);
-            memcpy(visualGrayBaseline, visualGrayCurrent, pixels);
+            visualBaseLen = jpegLength;
+            visualBaseMeanX100 = curMeanX100;
             visualConfirmCount = 0;
         } else {
             Serial.println("[VISUAL] Snapshot not queued; will retry");
@@ -2154,6 +2034,7 @@ void visualActivityTask(void* pvParameters) {
     }
 }
 #endif // VISUAL_ACTIVITY_ENABLED
+
 
 // ==========================================
 // 18. FREERTOS TASKS
@@ -2244,7 +2125,7 @@ void streamPushTask(void* pvParameters) {
 
     const char* FRAME_TAIL = "\r\n";
     const size_t TAIL_LEN = 2;
-    const size_t CHUNK_SIZE = 1024;
+    const size_t CHUNK_SIZE = 4096;
     const uint32_t CLIENT_TIMEOUT_MS = 5000;
 
     uint8_t* localCopy = (uint8_t*)heap_caps_malloc(JPEG_BUFFER_CAPACITY,
@@ -2395,7 +2276,7 @@ void streamPushTask(void* pvParameters) {
                 state = ClientTxState();
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
 
@@ -2661,6 +2542,11 @@ void setup() {
     Serial.begin(115200);
     delay(300);
     Serial.println("\n=== Bipod ESP32 Camera ===");
+    Serial.printf("[SYS] Profile: %s | LED=%d (active %s) | SD CS=%d\n",
+                  ACTIVE_BOARD.name,
+                  ACTIVE_BOARD.statusLedPin,
+                  ACTIVE_BOARD.statusLedActiveHigh ? "high" : "low",
+                  ACTIVE_BOARD.sdCsPin);
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
     esp_task_wdt_config_t wdt_cfg = {
@@ -2857,13 +2743,6 @@ void setup() {
 
             setNetworkServicesActive(g_wifiOnline && WiFi.status() == WL_CONNECTED);
 
-#if BOARD_HAS_MICROPHONE
-            if (initMic()) {
-                if (xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0) != pdPASS) {
-                    Serial.println("[AUDIO] ERROR: Task creation failed");
-                }
-            }
-#endif
         } else {
             if (sdReady) writeTimeState("stolen_mode_ntp_triggered");
             Serial.println("[STOLEN] Wi-Fi and web server disabled");
@@ -2872,6 +2751,17 @@ void setup() {
         if (sdReady) writeTimeState("stolen_mode_power_on");
         Serial.println("[STOLEN] Wi-Fi and web server disabled");
     }
+
+    // Audio task runs regardless of stolen mode — the noise-trigger
+    // path needs it and works even when WiFi/web are down. The task
+    // body handles stolen mode via netStreamingAllowed.
+#if BOARD_HAS_MICROPHONE
+    if (initMic()) {
+        if (xTaskCreatePinnedToCore(audioStreamTask, "AudioStream", 4096, NULL, 2, NULL, 0) != pdPASS) {
+            Serial.println("[AUDIO] ERROR: Task creation failed");
+        }
+    }
+#endif
 
     if (xTaskCreatePinnedToCore(cameraCaptureTask, "CamCapture", 8192, NULL, 2, NULL, 1) != pdPASS) {
         Serial.println("[FATAL] Camera task creation failed");
