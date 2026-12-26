@@ -97,7 +97,7 @@ const char* TZ_INFO         = "NZST-12NZDT-13,M9.5.0/2,M4.1.0/3";
 #define REBOOT_INTERVAL_MS      (14ULL * 24ULL * 3600ULL * 1000ULL)
 
 #ifndef CAM_FRAMESIZE
-#define CAM_FRAMESIZE           FRAMESIZE_HD
+#define CAM_FRAMESIZE           HD
 #endif
 #ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY        30
@@ -1524,7 +1524,7 @@ void handleHttpOrientation() {
 }
 
 struct SupportedFramesize {
-    framesize_t size;
+    t size;
     const char* label;
 };
 
@@ -1533,6 +1533,7 @@ static const SupportedFramesize SUPPORTED_FRAMESIZES[] = {
     { FRAMESIZE_VGA,   "VGA (640x480)" },
     { FRAMESIZE_SVGA,  "SVGA (800x600)" },
     { FRAMESIZE_HD,    "HD (1280x720)" },
+    { FRAMESIZE_XGA,   "XGA (1024x768)" },
     { FRAMESIZE_SXGA,  "SXGA (1280x1024)" },
     { FRAMESIZE_UXGA,  "UXGA (1600x1200)" }
 };
